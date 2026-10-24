@@ -23,3 +23,4 @@ device facts live in Dominion entities; the how-to-fix-it detail lives here.
 - [media-stack-apis](media-stack-apis.md) — qBittorrent + Jellyfin: reaching their APIs from the host
 - [qbittorrent-swag-csrf-fix](qbittorrent-swag-csrf-fix.md) — qBit 5.x Origin/Host CSRF mismatch behind SWAG; fix Host header in all nginx blocks
 - [nextcloud-nginx-config-drift](nextcloud-nginx-config-drift.md) — pending: nextcloud nginx sample configs drifted since 2022
+- [fleet-disaster-recovery](fleet-disaster-recovery.md) — Operational runbook for fleet disaster recovery, service restoration, and systemd two-tier audits post-wipe
