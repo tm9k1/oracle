@@ -1398,6 +1398,7 @@ async def on_ready():
         app = await bot.application_info()
         owner = app.owner
         log.info("Bot owner: %s (id=%s)", owner, owner.id)
+        ALLOWED_IDS.add(owner.id)
         dm = await owner.create_dm()
 
         try:
@@ -1463,9 +1464,12 @@ async def on_ready():
 async def on_message(message: discord.Message):
     if message.author == bot.user or message.author.bot:
         return
+    log.info("Received message: author=%s (id=%s) channel=%s is_dm=%s content=%r",
+             message.author, message.author.id, message.channel.id, isinstance(message.channel, discord.DMChannel), message.content[:100])
     if not isinstance(message.channel, discord.DMChannel):
         return
     if message.author.id not in ALLOWED_IDS:
+        log.warning("Message from unauthorized user: %s (id=%s) — ignored. ALLOWED_IDS=%s", message.author, message.author.id, ALLOWED_IDS)
         return
 
     channel_id = str(message.channel.id)
