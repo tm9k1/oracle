@@ -96,7 +96,7 @@ MAX_MSG_CHUNKS = int(DISCORD_CFG.get("max_message_chunks", 4))
 
 # KB and session settings
 KB_CFG = CFG.get("kb", {})
-STALE_THRESHOLD = float(KB_CFG.get("stale_threshold_days", 7)) * 24 * 60 * 60
+STALE_THRESHOLD = float(KB_CFG.get("stale_threshold_days", 3)) * 24 * 60 * 60
 RESUME_MAX_AGE = float(KB_CFG.get("resume_max_age_minutes", 30)) * 60
 
 # AI backend settings
@@ -111,6 +111,12 @@ TIMEOUT_SECONDS = int(AI_CFG.get("timeout_seconds", 1500))
 NEW_SESSION_TRIGGERS = {
     "new session", "fresh session", "new", "fresh",
     "/new", "/fresh",
+}
+
+RELOAD_SESSION_TRIGGERS = {
+    "reload", "reload session", "reload previous session", "resume",
+    "resume session", "resume previous session",
+    "/reload", "/resume",
 }
 
 SAFE_WORD_RESTART_TRIGGERS = {
@@ -1186,6 +1192,7 @@ async def _dispatch(channel, user_text: str, session_id: Optional[str], channel_
         "started_at": existing.get("started_at", now),
         "pending_prompt": user_text,
         "msg_ids": existing.get("msg_ids", []),
+        "previous_session": existing.get("previous_session"),
     }
     save_sessions(sessions)
 
@@ -1293,6 +1300,7 @@ async def _dispatch(channel, user_text: str, session_id: Optional[str], channel_
         "started_at": existing.get("started_at", now),
         "pending_prompt": None,
         "msg_ids": (existing.get("msg_ids", []) + sent_ids)[-20:],
+        "previous_session": existing.get("previous_session"),
     }
     save_sessions(sessions)
     await _update_presence()
@@ -1536,9 +1544,54 @@ async def on_message(message: discord.Message):
         )
         return
 
+    # ── Reload / Resume previous session ──────────────────────────────────────
+    if not downloaded_attachments and clean_text in RELOAD_SESSION_TRIGGERS:
+        cur_s = sessions.get(channel_id, {})
+        prev_s = cur_s.get("previous_session")
+        if prev_s and prev_s.get("session_id"):
+            old_cur_sid = cur_s.get("session_id")
+            restored_sid = prev_s["session_id"]
+            sessions[channel_id] = {
+                "session_id": restored_sid,
+                "last_active": time.time(),
+                "started_at": prev_s.get("started_at", time.time()),
+                "pending_prompt": None,
+                "msg_ids": cur_s.get("msg_ids", []),
+                "previous_session": {
+                    "session_id": old_cur_sid,
+                    "last_active": cur_s.get("last_active"),
+                    "started_at": cur_s.get("started_at"),
+                    "transcript_path": _transcript_path(old_cur_sid),
+                } if old_cur_sid else None,
+            }
+            save_sessions(sessions)
+            await _update_presence()
+            await message.channel.send(f"Reloaded previous session (`{restored_sid[:8]}`).")
+            return
+        else:
+            await message.channel.send("No previous session found to reload.")
+            return
+
     # ── Explicit new session ──────────────────────────────────────────────────
-    if user_text.lower() in NEW_SESSION_TRIGGERS:
-        old_s = sessions.pop(channel_id, None)
+    if not downloaded_attachments and clean_text in NEW_SESSION_TRIGGERS:
+        old_s = sessions.get(channel_id)
+        prev_info = None
+        if old_s and old_s.get("session_id"):
+            old_sid = old_s["session_id"]
+            prev_info = {
+                "session_id": old_sid,
+                "last_active": old_s.get("last_active"),
+                "started_at": old_s.get("started_at"),
+                "transcript_path": _transcript_path(old_sid),
+            }
+        sessions[channel_id] = {
+            "session_id": None,
+            "last_active": time.time(),
+            "started_at": time.time(),
+            "pending_prompt": None,
+            "msg_ids": [],
+            "previous_session": prev_info,
+        }
         pending.pop(channel_id, None)
         save_sessions(sessions)
         await _update_presence()
@@ -1602,39 +1655,56 @@ async def on_message(message: discord.Message):
             )
             user_text = user_text + curiosity_context
 
-    # ── Pending stale confirmation ────────────────────────────────────────────
-    if channel_id in pending:
-        choice = message.content.strip().lower()
-        p = pending.pop(channel_id)
-        if choice in ("n", "new", "fresh"):
-            old_s = sessions.pop(channel_id, None)
+    # ── Session routing ───────────────────────────────────────────────────────
+    session = sessions.get(channel_id)
+    if session and session.get("session_id"):
+        elapsed = time.time() - session.get("last_active", 0)
+        if elapsed > STALE_THRESHOLD:
+            # Inactive for multiple days — auto-determine new session without prompting the user.
+            old_s = session
+            old_sid = old_s["session_id"]
+            old_tp = _transcript_path(old_sid)
+            elapsed_s = _fmt_elapsed(elapsed)
+
+            prev_info = {
+                "session_id": old_sid,
+                "last_active": old_s.get("last_active"),
+                "started_at": old_s.get("started_at"),
+                "transcript_path": old_tp,
+            }
+            sessions[channel_id] = {
+                "session_id": None,
+                "last_active": time.time(),
+                "started_at": time.time(),
+                "pending_prompt": None,
+                "msg_ids": [],
+                "previous_session": prev_info,
+            }
             save_sessions(sessions)
             await _update_presence()
+
+            old_poller = _bg_pollers.pop(channel_id, None)
+            if old_poller:
+                old_poller.cancel()
             old_compact = _compact_tasks.pop(channel_id, None)
             if old_compact:
                 old_compact.cancel()
             old_kb = _kb_extract_tasks.pop(channel_id, None)
             if old_kb:
                 old_kb.cancel()
-            if old_s and old_s.get("session_id"):
-                asyncio.create_task(_maybe_extract_kb(channel_id, old_s["session_id"], delay=0))
-            await _dispatch_with_reactions(message, message.channel, p["prompt"], None, channel_id)
-        else:
-            await _dispatch_with_reactions(message, message.channel, p["prompt"], p["session"]["session_id"], channel_id)
-        return
+            if old_sid:
+                asyncio.create_task(_maybe_extract_kb(channel_id, old_sid, delay=0))
 
-    # ── Normal routing ────────────────────────────────────────────────────────
-    session = sessions.get(channel_id)
-    if session:
-        elapsed = time.time() - session["last_active"]
-        if elapsed > STALE_THRESHOLD:
-            elapsed_s = _fmt_elapsed(elapsed)
-            started = datetime.fromtimestamp(session["started_at"]).strftime("%H:%M")
-            pending[channel_id] = {"session": session, "prompt": user_text}
-            await message.channel.send(
-                f"Session from {elapsed_s} ago (started {started}). `c` continue · `n` new"
+            log.info("Session %s inactive for %s (> stale threshold); auto-rolled into fresh session", old_sid[:8], elapsed_s)
+
+            session_ctx = (
+                f"\n\n[Session Context: The previous session ({old_sid[:8]}) was inactive for {elapsed_s} (multiple days). "
+                f"Auto-started a fresh session. Previous session transcript: {old_tp}. "
+                f"If the user's request requires info or context from that previous session, you can reload/read its transcript.]"
             )
+            await _dispatch_with_reactions(message, message.channel, user_text + session_ctx, None, channel_id)
             return
+
         await _dispatch_with_reactions(message, message.channel, user_text, session["session_id"], channel_id)
     else:
         await _dispatch_with_reactions(message, message.channel, user_text, None, channel_id)

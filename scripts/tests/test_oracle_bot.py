@@ -218,6 +218,74 @@ class TestImageAndAttachmentFeatures(unittest.IsolatedAsyncioTestCase):
             self.assertIn("[Inbound Attachments]", called_prompt)
             self.assertIn("homelab_rack.png", called_prompt)
 
+    async def test_on_message_auto_stale_new_session(self):
+        mock_msg = MagicMock()
+        mock_msg.author = MagicMock()
+        mock_msg.author.bot = False
+        mock_msg.author.id = 123456789012345678
+        mock_msg.channel = MagicMock(spec=oracle_bot.discord.DMChannel)
+        mock_msg.channel.id = 987654321
+        mock_msg.content = "What was that task again?"
+        mock_msg.attachments = []
+        mock_msg.reference = None
+
+        chan_id = "987654321"
+        old_time = time.time() - (4 * 86400)  # 4 days ago (> 3 days stale threshold)
+        oracle_bot.sessions[chan_id] = {
+            "session_id": "old-session-12345678",
+            "last_active": old_time,
+            "started_at": old_time,
+            "pending_prompt": None,
+            "msg_ids": [],
+        }
+
+        with patch.object(oracle_bot, "ALLOWED_IDS", {123456789012345678}), \
+             patch.object(oracle_bot, "_dispatch_with_reactions", new_callable=AsyncMock) as mock_dispatch:
+            await oracle_bot.on_message(mock_msg)
+            mock_dispatch.assert_called_once()
+            call_args = mock_dispatch.call_args[0]
+            # Must dispatch with fresh session (None)
+            self.assertIsNone(call_args[3])
+            # Must contain session context referencing previous session
+            self.assertIn("old-sess", call_args[2])
+            self.assertIn("Session Context", call_args[2])
+            # Must store previous session info in sessions dict
+            self.assertIsNotNone(oracle_bot.sessions[chan_id].get("previous_session"))
+            self.assertEqual(oracle_bot.sessions[chan_id]["previous_session"]["session_id"], "old-session-12345678")
+
+    async def test_on_message_reload_session(self):
+        mock_msg = MagicMock()
+        mock_msg.author = MagicMock()
+        mock_msg.author.bot = False
+        mock_msg.author.id = 123456789012345678
+        mock_msg.channel = MagicMock(spec=oracle_bot.discord.DMChannel)
+        mock_msg.channel.id = 987654321
+        mock_msg.channel.send = AsyncMock()
+        mock_msg.content = "/reload"
+        mock_msg.attachments = []
+        mock_msg.reference = None
+
+        chan_id = "987654321"
+        oracle_bot.sessions[chan_id] = {
+            "session_id": "current-session-abc",
+            "last_active": time.time(),
+            "started_at": time.time(),
+            "pending_prompt": None,
+            "msg_ids": [],
+            "previous_session": {
+                "session_id": "prev-session-xyz",
+                "last_active": time.time() - 1000,
+                "started_at": time.time() - 2000,
+            }
+        }
+
+        with patch.object(oracle_bot, "ALLOWED_IDS", {123456789012345678}):
+            await oracle_bot.on_message(mock_msg)
+            self.assertEqual(oracle_bot.sessions[chan_id]["session_id"], "prev-session-xyz")
+            self.assertEqual(oracle_bot.sessions[chan_id]["previous_session"]["session_id"], "current-session-abc")
+            mock_msg.channel.send.assert_called_once()
+            self.assertIn("Reloaded previous session", mock_msg.channel.send.call_args[0][0])
+
 
 if __name__ == "__main__":
     unittest.main()

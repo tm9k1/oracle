@@ -840,7 +840,12 @@ class CuriosityEngine:
         stopwords = {
             "the", "and", "for", "with", "this", "that", "you", "are", "have", "from",
             "open", "questions", "notes", "regarding", "dominion", "still", "been",
-            "leaning", "what", "how", "will", "would", "about", "your", "can", "our"
+            "leaning", "what", "how", "will", "would", "about", "your", "can", "our",
+            "when", "only", "keep", "all", "time", "now", "away", "home", "just",
+            "also", "into", "some", "more", "then", "them", "there", "they", "were",
+            "which", "whose", "does", "done", "need", "used", "uses", "useful",
+            "using", "able", "make", "made", "determine", "multiple", "days",
+            "session", "info", "reload", "reloading", "previous", "current"
         }
         topic_keywords = topic_words - stopwords
 
@@ -857,18 +862,24 @@ class CuriosityEngine:
             s1, s2 = stem(w1), stem(w2)
             if s1 == s2:
                 return True
-            return len(s1) >= 3 and len(s2) >= 3 and (s1.startswith(s2) or s2.startswith(s1))
+            return len(s1) >= 4 and len(s2) >= 4 and (s1.startswith(s2) or s2.startswith(s1))
 
-        if any(words_align(uw, tw) for uw in user_words for tw in topic_keywords):
+        # Direct mention of the topic is strong evidence of an answer
+        if topic and len(topic) >= 3 and topic in lower:
             return "answer"
 
-        # Check for direct concise choice answers (e.g. "accept", "size up", "second ups", "yes", "no")
-        if len(text.split()) <= 6:
+        # Require at least 2 distinct domain keywords to match unless topic is directly mentioned
+        aligned_count = sum(1 for tw in topic_keywords if any(words_align(uw, tw) for uw in user_words))
+        if aligned_count >= 2:
+            return "answer"
+
+        # Check for direct concise choice answers (e.g. "yes", "no", "on-demand", "always")
+        if len(text.split()) <= 4:
             q_choices = set(re.findall(r"\b\w{3,}\b", question)) - stopwords
             if any(words_align(uw, qc) for uw in user_words for qc in q_choices):
                 return "answer"
 
-        # If it's a pure question from the user or unreferenced statement with no overlap, it's unrelated
+        # Otherwise, treat as unrelated to avoid false triggers
         return "unrelated"
 
     def record_answer(self, user_answer: str, auto_stage: bool = True) -> Tuple[ActiveQuestion, Optional[Path]]:
