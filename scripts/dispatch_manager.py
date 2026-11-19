@@ -11,12 +11,11 @@ import logging
 import os
 import re
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import os
 log = logging.getLogger("oracle.dispatch")
 
 AI_DIR = Path(os.environ.get("ORACLE_DIR") or Path(__file__).resolve().parent.parent)
@@ -44,6 +43,7 @@ def _get_default_dispatch_file() -> Path:
 
 DEFAULT_DISPATCH_FILE = _get_default_dispatch_file()
 STATE_FILE = AI_DIR / "dispatches_sent.json"
+CONFIRMED_STATE_FILE = AI_DIR / "dispatches_confirmed.json"
 
 
 @dataclass
@@ -56,11 +56,14 @@ class Dispatch:
     due_date: Optional[str]  # ISO format YYYY-MM-DD
     what: str
     raw_block: str
+    trigger_type: str = "date"  # "date" or "topic"
+    topic: Optional[str] = None
+    attachments: List[str] = field(default_factory=list)
 
     @property
     def is_due(self) -> bool:
-        """Check if dispatch is due based on current date."""
-        if not self.due_date:
+        """Check if dispatch is due based on current date (for date triggers)."""
+        if self.trigger_type != "date" or not self.due_date:
             return False
         try:
             d = date.fromisoformat(self.due_date)
@@ -72,6 +75,62 @@ class Dispatch:
         t = self.target.strip().lower()
         tn = target_name.strip().lower()
         return t == tn or tn in t or t in ("all", "any")
+
+    def matches_topic(self, text: str) -> bool:
+        """Check if the provided text mentions/touches on this dispatch's topic."""
+        if self.trigger_type != "topic" or not self.topic:
+            return False
+        t_clean = self.topic.strip().lower()
+        text_clean = text.lower()
+        if t_clean in text_clean:
+            return True
+        # Also match if all significant keywords (length >= 3) appear in text
+        words = [w for w in re.findall(r"\w+", t_clean) if len(w) >= 3]
+        if words and all(w in text_clean for w in words):
+            return True
+        return False
+
+
+def extract_attachments(block: str) -> List[str]:
+    """Parse file paths ending in .img, .bin, .zip, .pdf, .tar.gz, etc., or explicitly marked attach/attachment."""
+    found: List[str] = []
+
+    # 1. Explicit marker lines: - **attach:** ... or - **attachment:** ... or - **attachments:** ...
+    explicit_m = re.findall(r"-\s+\*\*(?:attachment|attachments|attach):\*\*\s*([^\n]+)", block, re.IGNORECASE)
+    for m in explicit_m:
+        parts = re.split(r"[,;]\s*", m)
+        for part in parts:
+            clean = part.strip().strip("`'\"*")
+            if clean and clean not in found:
+                found.append(clean)
+
+    # 2. Parse file paths ending in known extensions (.img, .bin, .zip, .pdf, .tar.gz, .tgz, .gz, .png, .jpg, .jpeg)
+    ext_pattern = re.compile(
+        r'(?:(?<=[\s"\'`\(\[])|^)((?:/[^\s"\'`\(\)]+|[A-Za-z0-9_.~/-]+)\.(?:img|bin|zip|pdf|tar\.gz|tgz|gz|png|jpe?g))\b',
+        re.IGNORECASE
+    )
+    for match in ext_pattern.finditer(block):
+        p = match.group(1).strip().strip("`'\",:;)*")
+        if p and p not in found:
+            found.append(p)
+
+    # 3. Explicit inline attach: <path> (outside of header lines)
+    inline_attach = re.findall(r"\battach(?:ment)?:\s*(?:\*\*)?\s*([^\s,;`'\"]+)", block, re.IGNORECASE)
+    for p in inline_attach:
+        clean = p.strip().strip("`'\",:;)*")
+        if clean and clean not in found and "." in clean:
+            found.append(clean)
+
+    # Deduplicate: if an absolute path /path/to/foo.ext and a basename foo.ext are both in found,
+    # keep the longer/more specific path
+    final_paths = []
+    for p in found:
+        if any(other != p and other.endswith("/" + p) for other in found):
+            continue
+        final_paths.append(p)
+
+    return final_paths
+
 
 def clean_dispatch_for_message(text: str) -> str:
     """Strip wikilinks and convert robotic dispatch instructions into natural assistant text."""
@@ -92,9 +151,10 @@ def clean_dispatch_for_message(text: str) -> str:
 
 
 class DispatchManager:
-    def __init__(self, dispatch_path: Optional[Path] = None, state_path: Optional[Path] = None):
+    def __init__(self, dispatch_path: Optional[Path] = None, state_path: Optional[Path] = None, confirmed_path: Optional[Path] = None):
         self.dispatch_path = Path(dispatch_path or DEFAULT_DISPATCH_FILE)
         self.state_path = Path(state_path or STATE_FILE)
+        self.confirmed_path = Path(confirmed_path or (self.state_path.parent / "dispatches_confirmed.json"))
 
     def load_state(self) -> Dict[str, Any]:
         if self.state_path.exists():
@@ -116,18 +176,143 @@ class DispatchManager:
         state = self.load_state()
         return dispatch_id in state
 
+    def load_confirmed_state(self) -> Dict[str, Any]:
+        if self.confirmed_path.exists():
+            try:
+                return json.loads(self.confirmed_path.read_text(encoding="utf-8"))
+            except Exception as e:
+                log.warning("Failed to load confirmed state %s: %s", self.confirmed_path, e)
+                return {}
+        return {}
+
+    def save_confirmed_state(self, state: Dict[str, Any]) -> None:
+        try:
+            self.confirmed_path.parent.mkdir(parents=True, exist_ok=True)
+            self.confirmed_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        except Exception as e:
+            log.error("Failed to save confirmed state %s: %s", self.confirmed_path, e)
+
+    def is_confirmed(self, dispatch_id: str) -> bool:
+        state = self.load_confirmed_state()
+        return dispatch_id in state
+
+    def mark_confirmed(self, dispatch: Dispatch, details: Optional[Dict[str, Any]] = None) -> None:
+        state = self.load_confirmed_state()
+        state[dispatch.id] = {
+            "title": dispatch.title,
+            "target": dispatch.target,
+            "trigger": dispatch.trigger,
+            "trigger_type": dispatch.trigger_type,
+            "confirmed_at": datetime.now().isoformat(),
+            **(details or {})
+        }
+        self.save_confirmed_state(state)
+        log.info("Marked dispatch %s as confirmed", dispatch.id)
+
+    def get_unconfirmed_for(self, target: str = "oracle") -> List[Dispatch]:
+        """Get pending dispatches for target that have not been confirmed yet."""
+        pending = self.get_pending_for(target)
+        confirmed_state = self.load_confirmed_state()
+        return [d for d in pending if d.id not in confirmed_state and not self.is_dispatched(d.id)]
+
+    def get_topic_dispatches_for(self, target: str = "oracle") -> List[Dispatch]:
+        """Get pending topic-triggered dispatches that have not yet fired."""
+        pending = self.get_pending_for(target)
+        return [d for d in pending if d.trigger_type == "topic" and not self.is_dispatched(d.id)]
+
     def mark_dispatched(self, dispatch: Dispatch, channel_id: Optional[str] = None, message_id: Optional[int] = None) -> None:
         state = self.load_state()
         state[dispatch.id] = {
             "target": dispatch.target,
             "title": dispatch.title,
             "due_date": dispatch.due_date,
+            "trigger": dispatch.trigger,
+            "trigger_type": dispatch.trigger_type,
             "sent_at": datetime.now().isoformat(),
             "channel_id": channel_id,
             "message_id": message_id,
         }
         self.save_state(state)
         log.info("Marked dispatch %s as sent", dispatch.id)
+
+        # Constitutional auto lane cleanup (Article V, v1.15):
+        # A fired request is complete: outcome to CHANGELOG.md, request deleted from DISPATCH.md.
+        self.record_completion_in_changelog(dispatch)
+        self.remove_dispatch(dispatch)
+
+    def record_completion_in_changelog(self, dispatch: Dispatch) -> bool:
+        """Append a dated completion entry to CHANGELOG.md."""
+        changelog_path = self.dispatch_path.parent / "CHANGELOG.md"
+        if not changelog_path.exists():
+            log.warning("Changelog file does not exist: %s", changelog_path)
+            return False
+
+        try:
+            content = changelog_path.read_text(encoding="utf-8")
+            today_str = date.today().isoformat()
+            trigger_info = f", due {dispatch.due_date}" if dispatch.due_date else (f", trigger: topic: {dispatch.topic}" if dispatch.topic else (f", trigger: {dispatch.trigger}" if dispatch.trigger else ""))
+            filed_str = f"filed {dispatch.filed}" if dispatch.filed else "auto lane"
+
+            entry = (
+                f"## {today_str} — Auto dispatch delivered: {dispatch.title}\n\n"
+                f"Routine act — auto lane dispatch completed by [[oracle]]:\n"
+                f"- **Completed:** `→ {dispatch.target} — {dispatch.title}` ({filed_str}{trigger_info}). "
+                f"Delivered to sovereign via Discord DM; request removed from `DISPATCH.md`.\n\n"
+            )
+
+            # Insert before the first '## ' section (reverse chronological order)
+            first_h2 = re.search(r"^##\s+", content, re.MULTILINE)
+            if first_h2:
+                idx = first_h2.start()
+                new_content = content[:idx] + entry + content[idx:]
+            else:
+                new_content = content + "\n\n" + entry
+
+            changelog_path.write_text(new_content, encoding="utf-8")
+            log.info("Recorded completion of dispatch [%s] to %s", dispatch.id, changelog_path)
+            return True
+        except Exception as e:
+            log.error("Failed to record completion to changelog %s: %s", changelog_path, e)
+            return False
+
+    def remove_dispatch(self, dispatch: Dispatch) -> bool:
+        """Remove a completed request block from DISPATCH.md."""
+        if not self.dispatch_path.exists():
+            log.warning("Dispatch file does not exist: %s", self.dispatch_path)
+            return False
+
+        try:
+            content = self.dispatch_path.read_text(encoding="utf-8")
+
+            escaped_target = re.escape(dispatch.target)
+            escaped_title = re.escape(dispatch.title)
+
+            pattern = re.compile(
+                rf"^###\s+→\s*{escaped_target}\s*[—–-]\s*{escaped_title}\b.*?(?=(?:\n###\s+→|\n##\s+|\Z))",
+                re.MULTILINE | re.DOTALL
+            )
+
+            match = pattern.search(content)
+            if match:
+                start, end = match.span()
+                new_content = content[:start] + content[end:]
+                new_content = re.sub(r"\n{3,}", "\n\n", new_content).rstrip() + "\n"
+                self.dispatch_path.write_text(new_content, encoding="utf-8")
+                log.info("Removed dispatch [%s] (%s) from %s", dispatch.id, dispatch.title, self.dispatch_path)
+                return True
+
+            if dispatch.raw_block and dispatch.raw_block in content:
+                new_content = content.replace(dispatch.raw_block, "")
+                new_content = re.sub(r"\n{3,}", "\n\n", new_content).rstrip() + "\n"
+                self.dispatch_path.write_text(new_content, encoding="utf-8")
+                log.info("Removed dispatch [%s] via raw_block from %s", dispatch.id, self.dispatch_path)
+                return True
+
+            log.warning("Could not find dispatch [%s] (%s) in %s to remove", dispatch.id, dispatch.title, self.dispatch_path)
+            return False
+        except Exception as e:
+            log.error("Failed to remove dispatch [%s] from %s: %s", dispatch.id, self.dispatch_path, e)
+            return False
 
     def parse_dispatches(self) -> List[Dispatch]:
         """Parse pending dispatches from DISPATCH.md."""
@@ -174,14 +359,25 @@ class DispatchManager:
             trigger_m = re.search(r"-\s+\*\*(?:trigger|due|trigger\s*/\s*due):\*\*\s*([^\n]+)", block, re.IGNORECASE)
             trigger = trigger_m.group(1).strip() if trigger_m else ""
 
+            trigger_type = "date"
+            topic = None
             due_date = None
+
             if trigger:
-                date_m = re.search(r"(\d{4}-\d{2}-\d{2})", trigger)
-                if date_m:
-                    due_date = date_m.group(1)
+                topic_m = re.search(r"(?:^|[\s;,-])topic:\s*([^\n;]+)", trigger, re.IGNORECASE)
+                if topic_m:
+                    trigger_type = "topic"
+                    topic = topic_m.group(1).strip()
+                else:
+                    date_m = re.search(r"(\d{4}-\d{2}-\d{2})", trigger)
+                    if date_m:
+                        due_date = date_m.group(1)
+                        trigger_type = "date"
 
             what_m = re.search(r"-\s+\*\*what:\*\*\s*(.+?)(?=\n-\s+\*\*|\Z)", block, re.DOTALL | re.IGNORECASE)
             what = what_m.group(1).strip() if what_m else ""
+
+            attachments = extract_attachments(block)
 
             slug_seed = f"{target}:{title}:{filed}"
             disp_id = hashlib.sha256(slug_seed.encode("utf-8")).hexdigest()[:12]
@@ -194,7 +390,10 @@ class DispatchManager:
                 trigger=trigger,
                 due_date=due_date,
                 what=what,
-                raw_block=block
+                raw_block=block,
+                trigger_type=trigger_type,
+                topic=topic,
+                attachments=attachments,
             ))
 
         return dispatches
@@ -205,7 +404,7 @@ class DispatchManager:
         return [d for d in all_d if d.matches_target(target)]
 
     def get_due_for(self, target: str = "oracle", ignore_already_sent: bool = True) -> List[Dispatch]:
-        """Get dispatches that are due today or overdue."""
+        """Get dispatches that are due today or overdue (date triggers)."""
         pending = self.get_pending_for(target)
         due = [d for d in pending if d.is_due]
         if ignore_already_sent:
@@ -254,8 +453,14 @@ def main():
         print(f"Pending Dispatches ({len(items)}):")
         for idx, item in enumerate(items, 1):
             sent_tag = " [SENT]" if dm.is_dispatched(item.id) else ""
-            due_tag = f" (Due: {item.due_date})" if item.due_date else f" ({item.trigger})"
-            print(f" {idx}. [{item.id}] → {item.target}: {item.title}{due_tag}{sent_tag}")
+            if item.trigger_type == "topic":
+                due_tag = f" (Topic: {item.topic})"
+            elif item.due_date:
+                due_tag = f" (Due: {item.due_date})"
+            else:
+                due_tag = f" ({item.trigger})"
+            att_tag = f" [Attach: {len(item.attachments)}]" if item.attachments else ""
+            print(f" {idx}. [{item.id}] → {item.target}: {item.title}{due_tag}{sent_tag}{att_tag}")
 
     elif args.action == "due":
         target = "oracle" if args.target == "all" else args.target

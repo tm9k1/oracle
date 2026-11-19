@@ -16,7 +16,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import discord
 
@@ -91,6 +91,7 @@ def get_allowed_ids() -> set[int]:
     return ids
 
 ALLOWED_IDS = get_allowed_ids()
+PIYUSH_DISCORD_IDS = [1199447208844599317, 383632814181974016]
 EDIT_INTERVAL = float(DISCORD_CFG.get("edit_interval", 5.0))
 MAX_MSG_CHUNKS = int(DISCORD_CFG.get("max_message_chunks", 4))
 
@@ -271,6 +272,46 @@ def _status_text(text: str) -> str:
     nl = cut.find('\n')
     return cut[nl + 1:] if nl != -1 else cut
 
+
+def _format_activity_label(activity: str) -> str:
+    """Format an activity string (e.g. 'tool:run_command', 'thinking') into a user-friendly status badge."""
+    if not activity or activity in ("done", "generating"):
+        return ""
+    if activity.startswith("tool:"):
+        tool_name = activity.split(":", 1)[1]
+        friendly_names = {
+            "run_command": "running command",
+            "read_file": "reading file",
+            "edit_file": "editing file",
+            "write_file": "writing file",
+            "search_web": "searching web",
+            "invoke_subagent": "consulting subagent",
+            "send_message": "messaging subagent",
+            "manage_task": "checking task",
+        }
+        display = friendly_names.get(tool_name, tool_name)
+        return f"_⚙️ {display}..._"
+    if activity == "thinking":
+        return "_💭 Thinking..._"
+    return f"_{activity}..._"
+
+
+def _format_streaming_status(text: str, activity: str = "") -> str:
+    """Compose the Discord message text for streaming updates, including current activity indicators."""
+    badge = _format_activity_label(activity)
+    if not text.strip():
+        return badge or "_💭 Thinking..._"
+
+    base = _status_text(text)
+    if badge:
+        separator = "\n\n"
+        if len(base) + len(separator) + len(badge) <= 1990:
+            return f"{base}{separator}{badge}"
+        cutoff = 1990 - len(separator) - len(badge)
+        cut_base = _status_text(base[:cutoff])
+        return f"{cut_base}{separator}{badge}"
+    return base
+
 class _LazyStatus:
     """A status message that isn't sent until there's real content to show.
     First `set()` sends; subsequent calls edit.
@@ -308,7 +349,7 @@ class _LazyStatus:
         return self.msg
 
 
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4"}
 
 def _extract_image_attachments(text: str) -> tuple[str, list[Path]]:
     """
@@ -339,8 +380,8 @@ def _extract_image_attachments(text: str) -> tuple[str, list[Path]]:
         return m.group(0)
 
     # 1. Matches ![alt](path) or [alt](path)
-    cleaned = re.sub(r'!\[(.*?)\]\(((?:file://)?[^)\s]+?\.(?:png|jpe?g|webp|gif))\)', _md_repl, text, flags=re.IGNORECASE)
-    cleaned = re.sub(r'(?<!!)\[(.*?)\]\(((?:file://)?[^)\s]+?\.(?:png|jpe?g|webp|gif))\)', _md_repl, cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r'!\[(.*?)\]\(((?:file://)?[^)\s]+?\.(?:png|jpe?g|webp|gif|mp4))\)', _md_repl, text, flags=re.IGNORECASE)
+    cleaned = re.sub(r'(?<!!)\[(.*?)\]\(((?:file://)?[^)\s]+?\.(?:png|jpe?g|webp|gif|mp4))\)', _md_repl, cleaned, flags=re.IGNORECASE)
 
     # 2. Matches <attachment>path</attachment> or <image>path</image>
     def _tag_repl(m):
@@ -367,7 +408,7 @@ def _extract_image_attachments(text: str) -> tuple[str, list[Path]]:
             return ""
         return m.group(0)
 
-    cleaned = re.sub(r'\[ARTIFACT:[^\]]+\]\s*Path:\s*((?:file://)?\S+?\.(?:png|jpe?g|webp|gif))', _artifact_repl, cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r'\[ARTIFACT:[^\]]+\]\s*Path:\s*((?:file://)?\S+?\.(?:png|jpe?g|webp|gif|mp4))', _artifact_repl, cleaned, flags=re.IGNORECASE)
 
     # 5. Standalone file lines or Path: ... lines
     lines = []
@@ -566,7 +607,7 @@ async def _poll_background_tasks(channel, channel_id: str, session_id: str):
         try:
             async with _lock_for(channel_id):
                 async def on_periodic(t, a):
-                    await status.set(_status_text(t))
+                    await status.set(_format_streaming_status(t, a))
 
                 data = await ai_backend.stream_turn(
                     prompt="task-notification: one or more background tasks just completed. Report their results now.",
@@ -694,7 +735,61 @@ async def _daily_model_upgrade_checker(dm=None):
 # ── Dominion Dispatch Service ─────────────────────────────────────────────────
 
 _dispatch_checker_task: Optional[asyncio.Task] = None
-DISPATCH_CHECK_INTERVAL = float(CFG.get("dominion", {}).get("dispatch_check_interval_seconds", 3600))
+DISPATCH_CHECK_INTERVAL = float(CFG.get("dominion", {}).get("dispatch_check_interval_seconds", 30))
+
+
+async def _send_to_piyush_accounts(content: str, file_paths: Optional[List[str]] = None, dm_fallback=None) -> List[Tuple[int, int]]:
+    """
+    Send a DM to both of Piyush's Discord accounts (tm9k1 and taskmasaala).
+    Returns list of (user_id, message_id) tuples.
+    Falls back to dm_fallback if provided and no direct DM could be sent (e.g. in test fixtures).
+    """
+    sent = []
+    for uid in PIYUSH_DISCORD_IDS:
+        try:
+            user = None
+            if hasattr(bot, "fetch_user"):
+                try:
+                    user = await bot.fetch_user(uid)
+                except Exception:
+                    user = bot.get_user(uid)
+            elif hasattr(bot, "get_user"):
+                user = bot.get_user(uid)
+
+            if user:
+                files = []
+                if file_paths:
+                    for fp in file_paths:
+                        p = Path(os.path.expanduser(fp))
+                        if not p.is_absolute():
+                            cand = Path("/home/tm9k1") / p
+                            if cand.is_file():
+                                p = cand
+                        if p.is_file():
+                            files.append(discord.File(str(p)))
+                m = await user.send(content=content, files=files if files else None)
+                sent.append((uid, m.id))
+        except Exception as e:
+            log.warning("Could not send DM to Piyush account %s: %s", uid, e)
+
+    if not sent and dm_fallback:
+        try:
+            files = []
+            if file_paths:
+                for fp in file_paths:
+                    p = Path(os.path.expanduser(fp))
+                    if not p.is_absolute():
+                        cand = Path("/home/tm9k1") / p
+                        if cand.is_file():
+                            p = cand
+                    if p.is_file():
+                        files.append(discord.File(str(p)))
+            m = await dm_fallback.send(content, files=files if files else None)
+            sent.append((getattr(dm_fallback, "id", 0), getattr(m, "id", 0)))
+        except Exception as e:
+            log.warning("Could not send to dm_fallback: %s", e)
+
+    return sent
 
 
 async def _synthesize_dispatch_message(dispatch: Dispatch) -> str:
@@ -742,19 +837,37 @@ async def _synthesize_dispatch_message(dispatch: Dispatch) -> str:
 
 
 async def _periodic_dispatch_checker(dm=None):
-    """Periodically check DISPATCH.md for due dispatches targeting Oracle and notify owner via DM."""
-    await asyncio.sleep(45)
+    """
+    Periodically check DISPATCH.md every 30s for:
+    1. Confirm-on-add for new dispatches targeting Oracle (DM both Piyush accounts).
+    2. Due date-triggered dispatches (synthesize, attach files if present, DM, and mark complete).
+    """
+    await asyncio.sleep(15)
     while True:
         try:
-            if dm:
-                manager = DispatchManager()
-                due = manager.get_due_for("oracle", ignore_already_sent=True)
-                for d in due:
-                    log.info("Dispatch due for Oracle: [%s] %s — synthesizing and sending to owner DM", d.id, d.title)
-                    msg = await _synthesize_dispatch_message(d)
-                    sent_msg = await dm.send(msg)
-                    manager.mark_dispatched(d, channel_id=str(dm.id), message_id=sent_msg.id)
-                    await asyncio.sleep(2)
+            manager = DispatchManager()
+
+            # 1. Confirm-on-add: find any new/unconfirmed dispatches targeting oracle
+            unconfirmed = manager.get_unconfirmed_for("oracle")
+            for d in unconfirmed:
+                log.info("Confirming new dispatch on add: [%s] %s", d.id, d.title)
+                trigger_desc = d.trigger if d.trigger else (f"date: {d.due_date}" if d.due_date else "unspecified")
+                confirm_msg = f"📋 Dispatch accepted: **{d.title}** (trigger: {trigger_desc})"
+                await _send_to_piyush_accounts(confirm_msg, dm_fallback=dm)
+                manager.mark_confirmed(d)
+                await asyncio.sleep(1)
+
+            # 2. Check for due date-triggered dispatches
+            due = manager.get_due_for("oracle", ignore_already_sent=True)
+            for d in due:
+                log.info("Dispatch due for Oracle: [%s] %s — synthesizing and delivering", d.id, d.title)
+                msg = await _synthesize_dispatch_message(d)
+                sent = await _send_to_piyush_accounts(msg, file_paths=d.attachments, dm_fallback=dm)
+                chan_id = str(sent[0][0]) if sent else (str(dm.id) if dm else None)
+                msg_id = sent[0][1] if sent else None
+                manager.mark_dispatched(d, channel_id=chan_id, message_id=msg_id)
+                await asyncio.sleep(2)
+
         except Exception as e:
             log.error("Error in periodic dispatch checker: %s", e)
 
@@ -781,8 +894,14 @@ async def _handle_dispatch_command(channel, user_text: str):
         lines = [f"📋 **Dominion Pending Dispatches** (`{len(dispatches)}`):"]
         for idx, d in enumerate(dispatches, 1):
             sent_tag = "✅ *sent*" if manager.is_dispatched(d.id) else ("⏰ *due*" if d.is_due else "⏳ *waiting*")
-            due_str = f"due `{d.due_date}`" if d.due_date else (f"`{d.trigger}`" if d.trigger else "no trigger")
-            lines.append(f"{idx}. `[{d.id}]` **{d.target}**: {d.title}\n   └ {due_str} · {sent_tag}")
+            if d.trigger_type == "topic":
+                due_str = f"topic `{d.topic}`"
+            elif d.due_date:
+                due_str = f"due `{d.due_date}`"
+            else:
+                due_str = f"`{d.trigger}`" if d.trigger else "no trigger"
+            att_tag = f" · 📎 {len(d.attachments)} file(s)" if d.attachments else ""
+            lines.append(f"{idx}. `[{d.id}]` **{d.target}**: {d.title}\n   └ {due_str}{att_tag} · {sent_tag}")
         await channel.send("\n".join(lines))
 
     elif subcmd == "check":
@@ -793,7 +912,16 @@ async def _handle_dispatch_command(channel, user_text: str):
         sent_count = 0
         for d in due:
             msg = await _synthesize_dispatch_message(d)
-            sent_msg = await channel.send(msg)
+            files = []
+            for att in d.attachments:
+                p = Path(os.path.expanduser(att))
+                if not p.is_absolute():
+                    cand = Path("/home/tm9k1") / p
+                    if cand.is_file():
+                        p = cand
+                if p.is_file():
+                    files.append(discord.File(str(p)))
+            sent_msg = await channel.send(msg, files=files if files else None)
             manager.mark_dispatched(d, channel_id=str(channel.id), message_id=sent_msg.id)
             sent_count += 1
             await asyncio.sleep(1)
@@ -811,7 +939,16 @@ async def _handle_dispatch_command(channel, user_text: str):
             return
         d = matched[0]
         msg = await _synthesize_dispatch_message(d)
-        sent_msg = await channel.send(msg)
+        files = []
+        for att in d.attachments:
+            p = Path(os.path.expanduser(att))
+            if not p.is_absolute():
+                cand = Path("/home/tm9k1") / p
+                if cand.is_file():
+                    p = cand
+            if p.is_file():
+                files.append(discord.File(str(p)))
+        sent_msg = await channel.send(msg, files=files if files else None)
         manager.mark_dispatched(d, channel_id=str(channel.id), message_id=sent_msg.id)
 
     else:
@@ -944,7 +1081,8 @@ async def _periodic_routine_checker(dm=None):
                 due = manager.get_due_routines()
                 for r in due:
                     log.info("Routine due: [%s] %s — sending to owner DM", r.id, r.title)
-                    sent_msg = await dm.send(r.message)
+                    notification_text = r.format_notification()
+                    sent_msg = await dm.send(notification_text)
                     manager.mark_routine_sent(r, channel_id=str(dm.id), message_id=sent_msg.id)
                     await asyncio.sleep(1)
         except Exception as e:
@@ -992,6 +1130,48 @@ async def _handle_routine_command(channel, user_text: str):
             "• `/routine run <id>` — manually trigger a routine reminder"
         )
         await channel.send(help_text)
+
+
+async def _handle_docker_command(channel, user_text: str):
+    """Handle /docker commands in Discord."""
+    parts = user_text.strip().split()
+    cmd = parts[1].lower() if len(parts) > 1 else "help"
+
+    if cmd == "audit":
+        batch_arg = parts[2].lower() if len(parts) > 2 else "auto"
+        await channel.send("🔍 Running Docker service version audit now...")
+        from audit_docker_services import audit_batch
+        loop = asyncio.get_running_loop()
+        if batch_arg in ("1", "batch1"):
+            res = await loop.run_in_executor(None, lambda: audit_batch(1, dry_run=True))
+        elif batch_arg in ("2", "batch2"):
+            res = await loop.run_in_executor(None, lambda: audit_batch(2, dry_run=True))
+        elif batch_arg in ("all", "both"):
+            res1 = await loop.run_in_executor(None, lambda: audit_batch(1, dry_run=True))
+            res2 = await loop.run_in_executor(None, lambda: audit_batch(2, dry_run=True))
+            rep1 = res1.get("report") or res1.get("message") or ""
+            rep2 = res2.get("report") or res2.get("message") or ""
+            res = {"report": f"{rep1}\n\n{rep2}".strip()}
+        else:
+            day = datetime.now().day
+            chosen = 1 if day <= 14 else 2
+            res = await loop.run_in_executor(None, lambda: audit_batch(chosen, dry_run=True))
+
+        report = res.get("report") or res.get("message") or "Audit complete."
+        if len(report) <= 2000:
+            await channel.send(report)
+        else:
+            for chunk in [report[i:i+1900] for i in range(0, len(report), 1900)]:
+                await channel.send(chunk)
+    else:
+        await channel.send(
+            "🐳 **Oracle Docker Manager**:\n"
+            "• `/docker audit` — run current bi-weekly batch audit\n"
+            "• `/docker audit 1` — audit Batch 1 (Media & Downloads)\n"
+            "• `/docker audit 2` — audit Batch 2 (Cloud, Home & Infra)\n"
+            "• `/docker audit all` — audit all services"
+        )
+
 
 
 
@@ -1199,7 +1379,7 @@ async def _dispatch(channel, user_text: str, session_id: Optional[str], channel_
     status = _LazyStatus(channel)
 
     async def on_periodic_update(accumulated_text: str, current_activity: str):
-        await status.set(_status_text(accumulated_text))
+        await status.set(_format_streaming_status(accumulated_text, current_activity))
 
     try:
         async with _lock_for(channel_id):
@@ -1216,7 +1396,12 @@ async def _dispatch(channel, user_text: str, session_id: Optional[str], channel_
         log.error("AI backend error: %s", e)
         is_timeout = "timed out" in str(e).lower()
         if is_timeout:
-            await status.set("timed out after 25 min — session preserved, reply to check status or say `new session` to start fresh")
+            timeout_mins = int(TIMEOUT_SECONDS // 60)
+            err_msg = str(e).lower()
+            if "maximum turn duration" in err_msg:
+                await status.set("turn reached maximum duration limit — session preserved, reply to check status or say `new session` to start fresh")
+            else:
+                await status.set(f"session idle timed out (no activity for {timeout_mins}m) — session preserved, reply to check status or say `new session` to start fresh")
         else:
             await status.set(f"Error: {e}")
         sessions[channel_id]["pending_prompt"] = None
@@ -1624,10 +1809,44 @@ async def on_message(message: discord.Message):
         await _handle_routine_command(message.channel, user_text)
         return
 
+    # ── Docker Service Audit commands ─────────────────────────────────────────
+    if user_text.lower().startswith(("/docker", "/dockers")):
+        await _handle_docker_command(message.channel, user_text)
+        return
+
     # ── Reply context injection ───────────────────────────────────────────────
     reply_ctx = await _resolve_reply_context(message)
     if reply_ctx:
         user_text = f"{reply_ctx}\n\n{user_text}"
+
+    # ── Dominion Topic Trigger Dispatches ─────────────────────────────────────
+    disp_mgr = DispatchManager()
+    topic_dispatches = disp_mgr.get_topic_dispatches_for("oracle")
+    matched_topics = [d for d in topic_dispatches if d.matches_topic(user_text)]
+    for td in matched_topics:
+        log.info("Topic trigger fired for dispatch [%s] '%s' on topic '%s'", td.id, td.title, td.topic)
+        topic_ctx = (
+            f"\n\n[Dominion Dispatch: Topic '{td.topic}' came up in conversation, triggering dispatch task: '{td.title}'. "
+            f"Task details: {td.what}. "
+            f"Fulfill or incorporate this check-in/task concisely into your response as appropriate.]"
+        )
+        user_text = user_text + topic_ctx
+        files = []
+        for att in td.attachments:
+            p = Path(os.path.expanduser(att))
+            if not p.is_absolute():
+                cand = Path("/home/tm9k1") / p
+                if cand.is_file():
+                    p = cand
+            if p.is_file():
+                files.append(discord.File(str(p)))
+        if files:
+            try:
+                await message.channel.send(f"*(Dispatch attachment: {td.title})*", files=files)
+            except Exception as fe:
+                log.warning("Could not send dispatch files for %s: %s", td.id, fe)
+        msg_id_val = message.id if isinstance(message.id, int) else None
+        disp_mgr.mark_dispatched(td, channel_id=str(message.channel.id), message_id=msg_id_val)
 
     # ── Dominion Curiosity Conversation Tracking ──────────────────────────────
     active_q = curiosity_engine.get_active_question()

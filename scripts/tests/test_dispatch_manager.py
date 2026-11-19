@@ -39,6 +39,8 @@ class TestDispatchManager(unittest.TestCase):
     def setUp(self):
         self.temp_dir = TemporaryDirectory()
         self.dispatch_file = Path(self.temp_dir.name) / "DISPATCH.md"
+        self.changelog_file = Path(self.temp_dir.name) / "CHANGELOG.md"
+        self.changelog_file.write_text("# Changelog\n\n## 2026-09-24 — Prior entry\n\n- Existing item\n", encoding="utf-8")
         self.state_file = Path(self.temp_dir.name) / "dispatches_sent.json"
         self.future_date = (date.today() + timedelta(days=7)).isoformat()
         self.past_date = (date.today() - timedelta(days=4)).isoformat()
@@ -94,9 +96,15 @@ class TestDispatchManager(unittest.TestCase):
         due_after = self.manager.get_due_for("oracle")
         self.assertEqual(len(due_after), 0)
 
-        # But get_pending_for still sees it in markdown
+        # Removed from markdown per Constitution v1.15 auto lane rules
         pending = self.manager.get_pending_for("oracle")
-        self.assertEqual(len(pending), 2)
+        self.assertEqual(len(pending), 1)
+        self.assertNotIn("immediate test dispatch", self.dispatch_file.read_text(encoding="utf-8"))
+
+        # Recorded in CHANGELOG.md
+        changelog_content = self.changelog_file.read_text(encoding="utf-8")
+        self.assertIn("Auto dispatch delivered: immediate test dispatch", changelog_content)
+        self.assertIn("Completed:", changelog_content)
 
     def test_format_discord_message(self):
         dispatches = self.manager.parse_dispatches()
@@ -109,6 +117,77 @@ class TestDispatchManager(unittest.TestCase):
         # Content should be natural check-in
         self.assertIn("battery life", msg)
         self.assertIn("contrite-witness", msg)
+
+    def test_extract_attachments(self):
+        sample_block = """### → oracle — Test firmware update
+- **what:** Send /home/tm9k1/HIFIEC90.IMG (~5.2 MB) and /var/log/backup.zip to user.
+- **attach:** /tmp/manual.pdf
+"""
+        from dispatch_manager import extract_attachments
+        attachments = extract_attachments(sample_block)
+        self.assertIn("/home/tm9k1/HIFIEC90.IMG", attachments)
+        self.assertIn("/var/log/backup.zip", attachments)
+        self.assertIn("/tmp/manual.pdf", attachments)
+
+    def test_topic_trigger_parsing_and_matching(self):
+        topic_md = """# Dispatch
+## Pending
+### → oracle — Discuss homelab rack setup
+- **filed:** 2026-11-01, from infinity
+- **trigger:** topic: homelab rack
+- **what:** Check in on 10GbE switch and cable management.
+- **attachment:** /mnt/hdd/rack_layout.pdf
+"""
+        t_file = Path(self.temp_dir.name) / "TOPIC_DISPATCH.md"
+        t_file.write_text(topic_md, encoding="utf-8")
+        mgr = DispatchManager(dispatch_path=t_file, state_path=self.state_file)
+        dispatches = mgr.parse_dispatches()
+        self.assertEqual(len(dispatches), 1)
+        d = dispatches[0]
+        self.assertEqual(d.trigger_type, "topic")
+        self.assertEqual(d.topic, "homelab rack")
+        self.assertFalse(d.is_due)  # Topic triggers are not due by date
+        self.assertEqual(d.attachments, ["/mnt/hdd/rack_layout.pdf"])
+
+        # Matching tests
+        self.assertTrue(d.matches_topic("Hey Oracle, how is the homelab rack looking?"))
+        self.assertTrue(d.matches_topic("I spent the afternoon cleaning the homelab and organized the rack"))
+        self.assertFalse(d.matches_topic("What is the weather outside?"))
+
+    def test_confirm_on_add_state(self):
+        unconfirmed = self.manager.get_unconfirmed_for("oracle")
+        self.assertEqual(len(unconfirmed), 2)
+        target = unconfirmed[0]
+
+        self.assertFalse(self.manager.is_confirmed(target.id))
+        self.manager.mark_confirmed(target)
+        self.assertTrue(self.manager.is_confirmed(target.id))
+
+        # Reloading manager from same files should preserve confirmed state
+        mgr2 = DispatchManager(dispatch_path=self.dispatch_file, state_path=self.state_file)
+        self.assertTrue(mgr2.is_confirmed(target.id))
+        self.assertEqual(len(mgr2.get_unconfirmed_for("oracle")), 1)
+
+    def test_topic_dispatch_completion(self):
+        topic_md = """# Dispatch
+## Pending
+### → oracle — EchoPod UI review
+- **filed:** 2026-11-01, from infinity
+- **trigger:** topic: echopod ui
+- **what:** Ask how the 150x150 album art looks on the display.
+"""
+        t_file = Path(self.temp_dir.name) / "TOPIC_DISPATCH_2.md"
+        t_file.write_text(topic_md, encoding="utf-8")
+        mgr = DispatchManager(dispatch_path=t_file, state_path=self.state_file)
+        dispatches = mgr.parse_dispatches()
+        d = dispatches[0]
+
+        mgr.mark_dispatched(d, channel_id="dm-999", message_id=123)
+        self.assertTrue(mgr.is_dispatched(d.id))
+        self.assertNotIn("EchoPod UI review", t_file.read_text(encoding="utf-8"))
+        changelog = self.changelog_file.read_text(encoding="utf-8")
+        self.assertIn("Auto dispatch delivered: EchoPod UI review", changelog)
+        self.assertIn("topic: echopod ui", changelog)
 
 
 if __name__ == "__main__":
