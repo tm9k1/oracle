@@ -20,7 +20,7 @@ class TestBackendRegistry(unittest.TestCase):
     def test_get_agy_backend(self):
         backend = get_backend("agy")
         self.assertIsInstance(backend, AgyBackend)
-        self.assertTrue(backend.model.startswith("gemini-3."))
+        self.assertTrue(backend.model.startswith("gemini-"))
 
     def test_get_claude_backend(self):
         backend = get_backend("claude", model="sonnet")
@@ -81,6 +81,56 @@ class TestAgyBackend(unittest.IsolatedAsyncioTestCase):
         self.assertIn("gemini-3.7-flash-high", cmd)
         self.assertIn("--effort", cmd)
         self.assertIn("high", cmd)
+
+    def test_build_cmd_fallback_override_drops_effort(self):
+        # A fallback model may bake the tier into its name or reject --effort,
+        # so the override path must omit --effort and use the override model.
+        cmd = self.backend._build_cmd(
+            "p", session_id=None, output_format="json",
+            model_override="gemini-4-hydrogen-high",
+        )
+        self.assertIn("gemini-4-hydrogen-high", cmd)
+        self.assertNotIn("gemini-3.7-flash-high", cmd)
+        self.assertNotIn("--effort", cmd)
+
+    def test_resolve_latest_model_prefers_effort_tier_and_caches(self):
+        out = (
+            "Fetching available models...\n"
+            "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n"
+            "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n"
+        )
+        with patch("subprocess.run", return_value=MagicMock(stdout=out)) as m:
+            self.assertEqual(self.backend._resolve_latest_model(), "gemini-4-hydrogen-high")
+            # Second call is served from cache — `agy models` is not re-run.
+            self.assertEqual(self.backend._resolve_latest_model(), "gemini-4-hydrogen-high")
+            self.assertEqual(m.call_count, 1)
+
+    async def test_run_turn_falls_back_on_model_error(self):
+        err_proc = MagicMock()
+        err_proc.returncode = 1
+        err_proc.communicate = AsyncMock(return_value=(
+            b"",
+            b'error: invalid model selection (--model "gemini-3.7-flash-high" '
+            b'--effort "high"): --effort is not supported for model',
+        ))
+        ok_proc = MagicMock()
+        ok_proc.returncode = 0
+        ok_proc.communicate = AsyncMock(return_value=(
+            b'{"conversation_id":"c1","status":"SUCCESS","response":"ready","usage":{}}',
+            b"",
+        ))
+        with patch.object(self.backend, "_resolve_latest_model", return_value="gemini-4-hydrogen-high"):
+            with patch(
+                "asyncio.create_subprocess_exec",
+                AsyncMock(side_effect=[err_proc, ok_proc]),
+            ) as spawn:
+                res = await self.backend.run_turn("hi", session_id=None)
+        self.assertTrue(res.success)
+        self.assertEqual(res.result, "ready")
+        self.assertEqual(spawn.call_count, 2)
+        second_cmd = spawn.call_args_list[1].args
+        self.assertIn("gemini-4-hydrogen-high", second_cmd)
+        self.assertNotIn("--effort", second_cmd)
 
     def test_prepare_prompt_new_session(self):
         p = self.backend._prepare_prompt("user query", session_id=None, system_prompt="System instructions")

@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -17,8 +18,25 @@ from backends.base import BackendResult, BaseAIBackend
 
 log = logging.getLogger("oracle.backend.agy")
 
-DEFAULT_MODEL = "gemini-3.8-flash-high"
+DEFAULT_MODEL = "gemini-4-hydrogen"
 DEFAULT_EFFORT = "high"
+
+# Substrings that mean the CLI rejected our model/effort selection (model retired,
+# renamed, or the tier is baked into the model name). These are recoverable by
+# falling back to whatever Google currently offers.
+_MODEL_SELECTION_ERRORS = (
+    "invalid model selection",
+    "is not supported for model",
+    "unknown model",
+    "no such model",
+    "model not found",
+    "not a valid model",
+    "model is not available",
+    "invalid model",
+)
+
+# How long a resolved fallback model is cached before we re-query `agy models`.
+_FALLBACK_CACHE_TTL = 300.0
 
 
 def _find_agy(custom_path: Optional[str] = None) -> str:
@@ -52,6 +70,7 @@ class AgyBackend(BaseAIBackend):
         working_dir: Optional[str] = None,
         timeout_seconds: int = 1500,
         edit_interval: float = 5.0,
+        fallback_to_latest: bool = True,
         **kwargs: Any,
     ):
         super().__init__(
@@ -63,16 +82,67 @@ class AgyBackend(BaseAIBackend):
         self.effort = effort or DEFAULT_EFFORT
         self.binary = _find_agy(agy_path)
         self.edit_interval = edit_interval
+        # When the pinned model is rejected (retired/renamed), recover for the
+        # current turn by using whatever Google currently offers. The pin is never
+        # rewritten, so once it works again every turn goes straight back to it.
+        self.fallback_to_latest = fallback_to_latest
+        self._fallback_cache: tuple[float, Optional[str]] = (0.0, None)
 
     @property
     def name(self) -> str:
         return f"agy ({self.model})"
+
+    def _is_model_selection_error(self, err: str) -> bool:
+        low = (err or "").lower()
+        return any(s in low for s in _MODEL_SELECTION_ERRORS)
+
+    def _resolve_latest_model(self) -> Optional[str]:
+        """Ask the CLI what Google currently offers and pick the best match.
+
+        Prefers a model whose name carries our effort tier (e.g. ``-high``),
+        else the first gemini model listed. Result is cached briefly so a run of
+        failing turns doesn't re-query `agy models` every time. Never persisted —
+        the pin stays authoritative.
+        """
+        now = time.time()
+        ts, cached = self._fallback_cache
+        if cached and (now - ts) < _FALLBACK_CACHE_TTL:
+            return cached
+        try:
+            res = subprocess.run(
+                [self.binary, "models"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except Exception as e:
+            log.error("fallback: `agy models` failed: %s", e)
+            return None
+        gemini: list[str] = []
+        for line in res.stdout.splitlines():
+            line = line.strip()
+            if not line or line.startswith("Fetching"):
+                continue
+            model_id = line.split()[0]
+            if model_id.lower().startswith("gemini"):
+                gemini.append(model_id)
+        if not gemini:
+            log.error("fallback: no gemini models in `agy models` output")
+            return None
+        tier = (self.effort or "").lower()
+        chosen = next(
+            (m for m in gemini if tier and m.lower().endswith("-" + tier)),
+            gemini[0],
+        )
+        self._fallback_cache = (now, chosen)
+        return chosen
 
     def _build_cmd(
         self,
         prompt: str,
         session_id: Optional[str] = None,
         output_format: str = "stream-json",
+        model_override: Optional[str] = None,
     ) -> list[str]:
         add_dir = str(Path.home().anchor) if (sys.platform == "win32" and Path.home().anchor) else "/"
         base_cmd = [
@@ -85,9 +155,13 @@ class AgyBackend(BaseAIBackend):
             "--add-dir",
             add_dir,
         ]
-        if self.model:
-            base_cmd.extend(["--model", self.model])
-        if self.effort:
+        model = model_override or self.model
+        if model:
+            base_cmd.extend(["--model", model])
+        # Only pass --effort for the pinned model. A fallback model may bake the
+        # tier into its name (and some models reject --effort outright), so we
+        # omit it when recovering — getting back on our feet beats effort fidelity.
+        if self.effort and not model_override:
             base_cmd.extend(["--effort", self.effort])
         if session_id:
             base_cmd.extend(["--conversation", session_id])
@@ -120,9 +194,12 @@ class AgyBackend(BaseAIBackend):
         prompt: str,
         session_id: Optional[str] = None,
         system_prompt: Optional[str] = None,
+        _model_override: Optional[str] = None,
     ) -> BackendResult:
         full_prompt = self._prepare_prompt(prompt, session_id, system_prompt)
-        cmd = self._build_cmd(full_prompt, session_id, output_format="json")
+        cmd = self._build_cmd(
+            full_prompt, session_id, output_format="json", model_override=_model_override
+        )
 
         log.info("agy json %s session=%s", "resume" if session_id else "new", session_id or "-")
 
@@ -148,6 +225,21 @@ class AgyBackend(BaseAIBackend):
         if proc.returncode != 0:
             err_msg = stderr or stdout or f"exit code {proc.returncode}"
             log.error("agy json failed (exit %d): %s", proc.returncode, err_msg[:400])
+            if (
+                self.fallback_to_latest
+                and _model_override is None
+                and self._is_model_selection_error(err_msg)
+            ):
+                fb = self._resolve_latest_model()
+                if fb and fb != self.model:
+                    log.warning(
+                        "pinned model '%s' rejected (%s); falling back to latest '%s' for this turn",
+                        self.model, err_msg[:120], fb,
+                    )
+                    return await self.run_turn(
+                        prompt, session_id=session_id, system_prompt=system_prompt,
+                        _model_override=fb,
+                    )
             if session_id and ("not found" in err_msg.lower() or "subscriber fell behind" in err_msg.lower()):
                 log.warning("session %s unusable in agy (%s), retrying fresh", session_id, err_msg[:200])
                 return await self.run_turn(prompt, session_id=None, system_prompt=system_prompt)
@@ -184,9 +276,12 @@ class AgyBackend(BaseAIBackend):
         on_activity: Optional[Callable[[str], Awaitable[None]]] = None,
         periodic_status_callback: Optional[Callable[[str, str], Awaitable[None]]] = None,
         _is_retry: bool = False,
+        _model_override: Optional[str] = None,
     ) -> BackendResult:
         full_prompt = self._prepare_prompt(prompt, session_id, system_prompt)
-        cmd = self._build_cmd(full_prompt, session_id, output_format="stream-json")
+        cmd = self._build_cmd(
+            full_prompt, session_id, output_format="stream-json", model_override=_model_override
+        )
 
         log.info("agy stream-%s session=%s", "resume" if session_id else "new", session_id or "-")
 
@@ -304,6 +399,26 @@ class AgyBackend(BaseAIBackend):
         if proc.returncode != 0:
             log.error("agy stream failed (exit %d): %s", proc.returncode, stderr[:400])
             err_lower = stderr.lower()
+            if (
+                self.fallback_to_latest
+                and _model_override is None
+                and self._is_model_selection_error(stderr)
+            ):
+                fb = self._resolve_latest_model()
+                if fb and fb != self.model:
+                    log.warning(
+                        "pinned model '%s' rejected (%s); falling back to latest '%s' for this turn",
+                        self.model, stderr[:120], fb,
+                    )
+                    return await self.stream_turn(
+                        prompt=prompt,
+                        session_id=session_id,
+                        system_prompt=system_prompt,
+                        on_text_delta=on_text_delta,
+                        on_activity=on_activity,
+                        periodic_status_callback=periodic_status_callback,
+                        _model_override=fb,
+                    )
             if session_id and ("not found" in err_lower or "no conversation" in err_lower):
                 log.warning("agy session %s not found, retrying fresh", session_id)
                 return await self.stream_turn(

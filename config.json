@@ -1,17 +1,18 @@
 {
   "ai": {
     "backend": "agy",
-    "model": "gemini-3.8-flash-high",
+    "model": "gemini-4-hydrogen",
     "effort": "high",
     "timeout_seconds": 1500,
     "compact_threshold": 0.65,
     "compact_idle_seconds": 180,
     "auto_upgrade": {
-      "enabled": true,
-      "series": "flash",
+      "enabled": false,
+      "series": "hydrogen",
       "effort": "high",
       "check_interval_seconds": 86400
-    }
+    },
+    "fallback_to_latest": true
   },
   "discord": {
     "token": "YOUR_DISCORD_BOT_TOKEN_HERE",

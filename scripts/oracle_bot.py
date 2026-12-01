@@ -103,8 +103,9 @@ RESUME_MAX_AGE = float(KB_CFG.get("resume_max_age_minutes", 30)) * 60
 # AI backend settings
 AI_CFG = CFG.get("ai", {})
 BACKEND_NAME = os.environ.get("ORACLE_BACKEND") or AI_CFG.get("backend", "agy")
-BACKEND_MODEL = os.environ.get("ORACLE_MODEL") or AI_CFG.get("model", "gemini-3.7-flash-high")
+BACKEND_MODEL = os.environ.get("ORACLE_MODEL") or AI_CFG.get("model", "gemini-4-hydrogen")
 BACKEND_EFFORT = os.environ.get("ORACLE_EFFORT") or AI_CFG.get("effort", "high")
+BACKEND_FALLBACK = AI_CFG.get("fallback_to_latest", True)
 COMPACT_THRESHOLD = float(AI_CFG.get("compact_threshold", 0.65))
 COMPACT_IDLE_SECS = float(AI_CFG.get("compact_idle_seconds", 600))
 TIMEOUT_SECONDS = int(AI_CFG.get("timeout_seconds", 1500))
@@ -131,8 +132,8 @@ COMPACT_TRIGGERS = {
 CHANGES = (
     "**What's new since last run:**\n"
     "• Upgraded AI backend from Claude CLI to **Antigravity CLI (agy)**\n"
-    "• Default model: **Gemini 3.8 Flash (High reasoning)** — ultra fast and capable\n"
-    "• Added daily automated checks & self-upgrades for newer Gemini Flash releases\n"
+    "• Default model: **Gemini 4 Hydrogen (High reasoning)** — ultra fast and capable\n"
+    "• Pinned model with auto-fallback: if Google retires the pin, Oracle uses the latest offering to stay up, then returns to the pin once it works\n"
     "• Modular AI backend architecture: easily swap between agy, claude-cli, and other backends via config\n"
     "• Preserved all session routing, live streaming, Discord reactions, and recovery features"
 )
@@ -192,6 +193,7 @@ ai_backend: BaseAIBackend = get_backend(
     backend_type=BACKEND_NAME,
     model=BACKEND_MODEL,
     effort=BACKEND_EFFORT,
+    fallback_to_latest=BACKEND_FALLBACK,
     timeout_seconds=TIMEOUT_SECONDS,
     edit_interval=EDIT_INTERVAL,
 )
