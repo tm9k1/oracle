@@ -13,6 +13,12 @@ Oracle is an always-on, intelligent interface and operational bridge connecting 
 
 ---
 
+## 📂 Runtime state location
+
+**Every file Oracle\s runtime creates or mutates goes in `~/.local/oracle/` (`STATE_DIR`, override `ORACLE_STATE_DIR`), never in this repo.** The repo is code + docs + KB only. New runtime-maintained files resolve their path from `STATE_DIR`, not `AI_DIR`. See `knowledge/oracle-state-dir.md`.
+
+---
+
 ## 🤖 How an AI Agent Sets Up Oracle For a User
 
 When an operator asks you: **"Set up Oracle for me"**, follow this automated protocol:
