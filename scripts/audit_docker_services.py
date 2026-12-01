@@ -23,10 +23,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 AI_DIR = Path(os.environ.get("ORACLE_DIR") or Path(__file__).resolve().parent.parent)
+STATE_DIR = Path(os.environ.get("ORACLE_STATE_DIR") or Path.home() / ".local" / "oracle")
+STATE_DIR.mkdir(parents=True, exist_ok=True)
 CONFIG_PATH = AI_DIR / "config.json"
 ENV_PATH = AI_DIR / ".env"
 LOG_PATH = AI_DIR / "logs" / "docker_audit.log"
-STATE_PATH = AI_DIR / "docker_audit_state.json"
+STATE_PATH = STATE_DIR / "docker_audit_state.json"
 
 logging.basicConfig(
     level=logging.INFO,

@@ -39,8 +39,10 @@ from curiosity_engine import CuriosityEngine, ActiveQuestion
 from routine_manager import Routine, RoutineManager
 
 AI_DIR = Path(os.environ.get("ORACLE_DIR") or Path(__file__).resolve().parent.parent)
+STATE_DIR = Path(os.environ.get("ORACLE_STATE_DIR") or Path.home() / ".local" / "oracle")
+STATE_DIR.mkdir(parents=True, exist_ok=True)
 CONFIG_FILE = AI_DIR / "config.json"
-SESSIONS_FILE = AI_DIR / "sessions.json"
+SESSIONS_FILE = STATE_DIR / "sessions.json"
 LAST_CHANGES_FILE = AI_DIR / "last_changes.txt"
 RESTART_PENDING_FILE = AI_DIR / ".restart_pending"
 DOWNLOADS_DIR = AI_DIR / "downloads"

@@ -213,14 +213,14 @@ def clean_dispatch_for_message(text: str) -> str:
     return cleaned.strip()
 
 
+STATE_DIR = Path(os.environ.get("ORACLE_STATE_DIR") or Path.home() / ".local" / "oracle")
+STATE_DIR.mkdir(parents=True, exist_ok=True)
+
 class DispatchManager:
     def __init__(self, dispatch_path: Optional[Path] = None, state_path: Optional[Path] = None, confirmed_path: Optional[Path] = None):
         self.dispatch_path = Path(dispatch_path or find_default_dispatch_file())
-        default_ai_dir = self.dispatch_path.parent / ".ai"
-        if not default_ai_dir.exists():
-            default_ai_dir = Path.home() / ".ai"
-        self.state_path = Path(state_path or (default_ai_dir / "dispatches_sent.json"))
-        self.confirmed_path = Path(confirmed_path or (default_ai_dir / "dispatches_confirmed.json"))
+        self.state_path = Path(state_path or (STATE_DIR / "dispatches_sent.json"))
+        self.confirmed_path = Path(confirmed_path or (STATE_DIR / "dispatches_confirmed.json"))
 
     def load_state(self) -> Dict[str, Any]:
         if self.state_path.exists():

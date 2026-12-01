@@ -16,8 +16,10 @@ import os
 log = logging.getLogger("oracle.routine_manager")
 
 AI_DIR = Path(os.environ.get("ORACLE_DIR") or Path(__file__).resolve().parent.parent)
+STATE_DIR = Path(os.environ.get("ORACLE_STATE_DIR") or Path.home() / ".local" / "oracle")
+STATE_DIR.mkdir(parents=True, exist_ok=True)
 DEFAULT_ROUTINES_FILE = AI_DIR / "routines.json"
-DEFAULT_STATE_FILE = AI_DIR / "routine_state.json"
+DEFAULT_STATE_FILE = STATE_DIR / "routine_state.json"
 
 
 @dataclass

@@ -14,13 +14,7 @@ venv/
 *.key
 
 # Runtime Data, Logs & State
-sessions.json
 sessions/
-curiosity_state.json
-dispatches_sent.json
-routine_state.json
-dispatches_confirmed.json
-docker_audit_state.json
 .restart_pending
 last_changes.txt
 logs/

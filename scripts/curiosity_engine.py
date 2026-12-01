@@ -30,7 +30,9 @@ import os
 log = logging.getLogger("curiosity_engine")
 
 AI_DIR = Path(os.environ.get("ORACLE_DIR") or Path(__file__).resolve().parent.parent)
-DEFAULT_STATE_FILE = AI_DIR / "curiosity_state.json"
+STATE_DIR = Path(os.environ.get("ORACLE_STATE_DIR") or Path.home() / ".local" / "oracle")
+STATE_DIR.mkdir(parents=True, exist_ok=True)
+DEFAULT_STATE_FILE = STATE_DIR / "curiosity_state.json"
 DEFAULT_CONFIG_FILE = AI_DIR / "config.json"
 
 
