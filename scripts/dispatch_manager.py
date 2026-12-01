@@ -1,49 +1,114 @@
 #!/usr/bin/env python3
 """
-Dispatch Manager for Dominion — handles cross-machine requests targeting Oracle.
-Parses DISPATCH.md, detects due dispatches, tracks delivery state,
-and sends interactive dispatch notifications to the sovereign on Discord.
+Dominion Dispatch Manager — Unified cross-machine requests tool.
+Handles scheduling, parsing, status, and execution of dispatches.
+Adheres strictly to Dominion Constitution Article V schema and lifecycle.
+Supports timezone-aware date/time triggers (e.g. ICT, IST, UTC).
 """
 import argparse
 import hashlib
 import json
 import logging
 import os
+import platform
 import re
 import sys
-from dataclasses import asdict, dataclass, field
-from datetime import date, datetime
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-log = logging.getLogger("oracle.dispatch")
+log = logging.getLogger("dominion.dispatch")
 
-AI_DIR = Path(os.environ.get("ORACLE_DIR") or Path(__file__).resolve().parent.parent)
+TIMEZONE_OFFSETS = {
+    "ICT": 7.0,       # Indochina Time (Bangkok, Thailand)
+    "BKK": 7.0,
+    "THAILAND": 7.0,
+    "IST": 5.5,       # Indian Standard Time (Delhi, India)
+    "UTC": 0.0,
+    "GMT": 0.0,
+    "Z": 0.0,
+    "EST": -5.0,
+    "EDT": -4.0,
+    "CST": -6.0,
+    "CDT": -5.0,
+    "MST": -7.0,
+    "MDT": -6.0,
+    "PST": -8.0,
+    "PDT": -7.0,
+    "SGT": 8.0,
+    "HKT": 8.0,
+    "JST": 9.0,
+}
 
 
-def _get_default_dispatch_file() -> Path:
+def find_default_dispatch_file() -> Path:
     env_file = os.environ.get("DISPATCH_FILE")
     if env_file:
         return Path(env_file)
-    cfg_file = AI_DIR / "config.json"
-    if cfg_file.exists():
-        try:
-            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
-            vpath = cfg.get("kb", {}).get("vault_path")
-            if vpath and (Path(vpath) / "DISPATCH.md").exists():
-                return Path(vpath) / "DISPATCH.md"
-        except Exception:
-            pass
-    if Path("/mnt/hdd/notes/Dominion/DISPATCH.md").exists():
-        return Path("/mnt/hdd/notes/Dominion/DISPATCH.md")
-    if (AI_DIR / "DISPATCH.md").exists():
-        return AI_DIR / "DISPATCH.md"
-    return AI_DIR / "knowledge/DISPATCH.md"
+    candidates = [
+        Path(__file__).resolve().parent.parent / "DISPATCH.md",
+        Path("/mnt/hdd/notes/Dominion/DISPATCH.md"),
+        Path.home() / ".notes/Dominion/DISPATCH.md",
+        Path.home() / ".ai/DISPATCH.md",
+        Path.home() / ".ai/knowledge/DISPATCH.md",
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    return candidates[0]
 
 
-DEFAULT_DISPATCH_FILE = _get_default_dispatch_file()
-STATE_FILE = AI_DIR / "dispatches_sent.json"
-CONFIRMED_STATE_FILE = AI_DIR / "dispatches_confirmed.json"
+def parse_trigger_datetime(trigger: str) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[datetime]]:
+    """
+    Parse a trigger string into (due_date, due_time, due_tz, due_datetime_utc).
+    Handles dates ('YYYY-MM-DD'), times ('HH:MM'), and timezones ('ICT', 'IST', '+07:00', etc.).
+    """
+    if not trigger:
+        return None, None, None, None
+
+    date_m = re.search(r"(\d{4}-\d{2}-\d{2})", trigger)
+    if not date_m:
+        return None, None, None, None
+
+    due_date = date_m.group(1)
+    time_m = re.search(r"(\d{1,2}:\d{2}(?::\d{2})?)", trigger)
+    due_time = None
+    due_tz = None
+    due_datetime_utc = None
+
+    if time_m:
+        raw_time = time_m.group(1)
+        parts = raw_time.split(":")
+        hh = int(parts[0])
+        mm = int(parts[1])
+        ss = int(parts[2]) if len(parts) > 2 else 0
+        due_time = f"{hh:02d}:{mm:02d}"
+
+        trailing = trigger[time_m.end():]
+        offset_m = re.search(r"([+-]\d{1,2}:?\d{2})", trailing)
+        tz_m = re.search(r"\b([A-Za-z]{2,8})\b", trailing)
+
+        offset_hours = None
+        if offset_m:
+            raw_off = offset_m.group(1).replace(":", "")
+            sign = 1 if raw_off[0] == "+" else -1
+            off_h = int(raw_off[1:3])
+            off_m = int(raw_off[3:5]) if len(raw_off) > 3 else 0
+            offset_hours = sign * (off_h + off_m / 60.0)
+            due_tz = offset_m.group(1)
+        elif tz_m and tz_m.group(1).upper() in TIMEZONE_OFFSETS:
+            due_tz = tz_m.group(1).upper()
+            offset_hours = TIMEZONE_OFFSETS[due_tz]
+        else:
+            due_tz = "IST"
+            offset_hours = 5.5
+
+        tz_obj = timezone(timedelta(hours=offset_hours))
+        local_dt = datetime(int(due_date[:4]), int(due_date[5:7]), int(due_date[8:10]), hh, mm, ss, tzinfo=tz_obj)
+        due_datetime_utc = local_dt.astimezone(timezone.utc)
+
+    return due_date, due_time, due_tz, due_datetime_utc
 
 
 @dataclass
@@ -59,12 +124,19 @@ class Dispatch:
     trigger_type: str = "date"  # "date" or "topic"
     topic: Optional[str] = None
     attachments: List[str] = field(default_factory=list)
+    due_time: Optional[str] = None
+    due_tz: Optional[str] = None
+    due_datetime_utc: Optional[datetime] = None
 
     @property
     def is_due(self) -> bool:
-        """Check if dispatch is due based on current date (for date triggers)."""
+        """Check if dispatch is due based on current date and time."""
         if self.trigger_type != "date" or not self.due_date:
             return False
+
+        if self.due_datetime_utc:
+            return datetime.now(timezone.utc) >= self.due_datetime_utc
+
         try:
             d = date.fromisoformat(self.due_date)
             return d <= date.today()
@@ -84,7 +156,6 @@ class Dispatch:
         text_clean = text.lower()
         if t_clean in text_clean:
             return True
-        # Also match if all significant keywords (length >= 3) appear in text
         words = [w for w in re.findall(r"\w+", t_clean) if len(w) >= 3]
         if words and all(w in text_clean for w in words):
             return True
@@ -95,7 +166,6 @@ def extract_attachments(block: str) -> List[str]:
     """Parse file paths ending in .img, .bin, .zip, .pdf, .tar.gz, etc., or explicitly marked attach/attachment."""
     found: List[str] = []
 
-    # 1. Explicit marker lines: - **attach:** ... or - **attachment:** ... or - **attachments:** ...
     explicit_m = re.findall(r"-\s+\*\*(?:attachment|attachments|attach):\*\*\s*([^\n]+)", block, re.IGNORECASE)
     for m in explicit_m:
         parts = re.split(r"[,;]\s*", m)
@@ -104,7 +174,6 @@ def extract_attachments(block: str) -> List[str]:
             if clean and clean not in found:
                 found.append(clean)
 
-    # 2. Parse file paths ending in known extensions (.img, .bin, .zip, .pdf, .tar.gz, .tgz, .gz, .png, .jpg, .jpeg)
     ext_pattern = re.compile(
         r'(?:(?<=[\s"\'`\(\[])|^)((?:/[^\s"\'`\(\)]+|[A-Za-z0-9_.~/-]+)\.(?:img|bin|zip|pdf|tar\.gz|tgz|gz|png|jpe?g))\b',
         re.IGNORECASE
@@ -114,15 +183,12 @@ def extract_attachments(block: str) -> List[str]:
         if p and p not in found:
             found.append(p)
 
-    # 3. Explicit inline attach: <path> (outside of header lines)
     inline_attach = re.findall(r"\battach(?:ment)?:\s*(?:\*\*)?\s*([^\s,;`'\"]+)", block, re.IGNORECASE)
     for p in inline_attach:
         clean = p.strip().strip("`'\",:;)*")
         if clean and clean not in found and "." in clean:
             found.append(clean)
 
-    # Deduplicate: if an absolute path /path/to/foo.ext and a basename foo.ext are both in found,
-    # keep the longer/more specific path
     final_paths = []
     for p in found:
         if any(other != p and other.endswith("/" + p) for other in found):
@@ -136,25 +202,25 @@ def clean_dispatch_for_message(text: str) -> str:
     """Strip wikilinks and convert robotic dispatch instructions into natural assistant text."""
     if not text:
         return ""
-    # Strip [[slug|label]] -> label, [[slug]] -> slug
     cleaned = re.sub(r"\[\[(?:[^\]|]+\|)?([^\]]+)\]\]", r"\1", text)
-    # Transform "Ask Piyush/user via Discord how/whether/..." into "Checking in on how/whether/..."
     cleaned = re.sub(
         r"^(?:Ask\s+(?:Piyush|the\s+sovereign|user)\s+(?:via\s+Discord\s+)?)(how|whether|if|about|on)?\s*",
         lambda m: f"Checking in on {m.group(1)} " if m.group(1) else "Checking in: ",
         cleaned,
         flags=re.IGNORECASE,
     )
-    # Strip any trailing directive footers like "Reply directly..."
     cleaned = re.sub(r"\n*_(?:Reply\s+directly[^\n]*|\([^\n]*reply[^\n]*\))_\s*$", "", cleaned, flags=re.IGNORECASE)
     return cleaned.strip()
 
 
 class DispatchManager:
     def __init__(self, dispatch_path: Optional[Path] = None, state_path: Optional[Path] = None, confirmed_path: Optional[Path] = None):
-        self.dispatch_path = Path(dispatch_path or DEFAULT_DISPATCH_FILE)
-        self.state_path = Path(state_path or STATE_FILE)
-        self.confirmed_path = Path(confirmed_path or (self.state_path.parent / "dispatches_confirmed.json"))
+        self.dispatch_path = Path(dispatch_path or find_default_dispatch_file())
+        default_ai_dir = self.dispatch_path.parent / ".ai"
+        if not default_ai_dir.exists():
+            default_ai_dir = Path.home() / ".ai"
+        self.state_path = Path(state_path or (default_ai_dir / "dispatches_sent.json"))
+        self.confirmed_path = Path(confirmed_path or (default_ai_dir / "dispatches_confirmed.json"))
 
     def load_state(self) -> Dict[str, Any]:
         if self.state_path.exists():
@@ -210,13 +276,11 @@ class DispatchManager:
         log.info("Marked dispatch %s as confirmed", dispatch.id)
 
     def get_unconfirmed_for(self, target: str = "oracle") -> List[Dispatch]:
-        """Get pending dispatches for target that have not been confirmed yet."""
         pending = self.get_pending_for(target)
         confirmed_state = self.load_confirmed_state()
         return [d for d in pending if d.id not in confirmed_state and not self.is_dispatched(d.id)]
 
     def get_topic_dispatches_for(self, target: str = "oracle") -> List[Dispatch]:
-        """Get pending topic-triggered dispatches that have not yet fired."""
         pending = self.get_pending_for(target)
         return [d for d in pending if d.trigger_type == "topic" and not self.is_dispatched(d.id)]
 
@@ -235,13 +299,10 @@ class DispatchManager:
         self.save_state(state)
         log.info("Marked dispatch %s as sent", dispatch.id)
 
-        # Constitutional auto lane cleanup (Article V, v1.15):
-        # A fired request is complete: outcome to CHANGELOG.md, request deleted from DISPATCH.md.
         self.record_completion_in_changelog(dispatch)
         self.remove_dispatch(dispatch)
 
     def record_completion_in_changelog(self, dispatch: Dispatch) -> bool:
-        """Append a dated completion entry to CHANGELOG.md."""
         changelog_path = self.dispatch_path.parent / "CHANGELOG.md"
         if not changelog_path.exists():
             log.warning("Changelog file does not exist: %s", changelog_path)
@@ -260,7 +321,6 @@ class DispatchManager:
                 f"Delivered to sovereign via Discord DM; request removed from `DISPATCH.md`.\n\n"
             )
 
-            # Insert before the first '## ' section (reverse chronological order)
             first_h2 = re.search(r"^##\s+", content, re.MULTILINE)
             if first_h2:
                 idx = first_h2.start()
@@ -276,14 +336,12 @@ class DispatchManager:
             return False
 
     def remove_dispatch(self, dispatch: Dispatch) -> bool:
-        """Remove a completed request block from DISPATCH.md."""
         if not self.dispatch_path.exists():
             log.warning("Dispatch file does not exist: %s", self.dispatch_path)
             return False
 
         try:
             content = self.dispatch_path.read_text(encoding="utf-8")
-
             escaped_target = re.escape(dispatch.target)
             escaped_title = re.escape(dispatch.title)
 
@@ -314,6 +372,60 @@ class DispatchManager:
             log.error("Failed to remove dispatch [%s] from %s: %s", dispatch.id, self.dispatch_path, e)
             return False
 
+    def add_dispatch(
+        self,
+        target: str,
+        title: str,
+        trigger: str,
+        what: str,
+        filed_from: Optional[str] = None,
+        attachments: Optional[List[str]] = None,
+    ) -> Dispatch:
+        """
+        Schedule a new dispatch adhering to Dominion Constitution Article V schema.
+        Appends cleanly under ## Pending in DISPATCH.md.
+        """
+        if not target or not title or not what:
+            raise ValueError("target, title, and what are required to schedule a dispatch")
+
+        today_str = date.today().isoformat()
+        if not filed_from:
+            node = platform.node().split(".")[0].lower()
+            filed_from = node or "spartan"
+
+        attachments = attachments or []
+        attach_str = ""
+        if attachments:
+            clean_att = [a.strip() for a in attachments if a.strip()]
+            if clean_att:
+                attach_str = f"\n- **attach:** {', '.join(clean_att)}"
+
+        new_entry = (
+            f"### → {target} — {title}\n\n"
+            f"- **filed:** {today_str}, from `{filed_from}`\n"
+            f"- **trigger:** {trigger}\n"
+            f"- **what:** {what}{attach_str}\n\n"
+        )
+
+        if not self.dispatch_path.exists():
+            content = "# Dispatch — cross-machine requests\n\n## Pending\n\n" + new_entry
+            self.dispatch_path.write_text(content, encoding="utf-8")
+        else:
+            content = self.dispatch_path.read_text(encoding="utf-8")
+            pending_match = re.search(r"^##\s+Pending\s*$", content, re.MULTILINE)
+            if pending_match:
+                insert_idx = pending_match.end()
+                new_content = content[:insert_idx] + "\n\n" + new_entry + content[insert_idx:].lstrip("\n")
+            else:
+                new_content = content.rstrip() + "\n\n## Pending\n\n" + new_entry
+            self.dispatch_path.write_text(new_content, encoding="utf-8")
+
+        dispatches = self.parse_dispatches()
+        for d in dispatches:
+            if d.target == target and d.title == title and d.filed.startswith(today_str):
+                return d
+        return dispatches[-1] if dispatches else None
+
     def parse_dispatches(self) -> List[Dispatch]:
         """Parse pending dispatches from DISPATCH.md."""
         if not self.dispatch_path.exists():
@@ -326,20 +438,16 @@ class DispatchManager:
             log.error("Failed to read %s: %s", self.dispatch_path, e)
             return []
 
-        # Find ## Pending section
         pending_match = re.search(r"^##\s+Pending\s*$", content, re.MULTILINE)
         if not pending_match:
             return []
 
         pending_text = content[pending_match.end():]
-        # Stop at next major header if any
         next_h2 = re.search(r"^##\s+[^\n]+", pending_text, re.MULTILINE)
         if next_h2:
             pending_text = pending_text[:next_h2.start()]
 
         dispatches = []
-        # Entries start with: ### → <target> — <title>
-        # (Supports em-dash '—', en-dash '–', or hyphen '-')
         entry_pattern = re.compile(
             r"^###\s+→\s*([a-zA-Z0-9_\.-]+)\s*[—–-]\s*([^\n]+)",
             re.MULTILINE
@@ -362,6 +470,9 @@ class DispatchManager:
             trigger_type = "date"
             topic = None
             due_date = None
+            due_time = None
+            due_tz = None
+            due_datetime_utc = None
 
             if trigger:
                 topic_m = re.search(r"(?:^|[\s;,-])topic:\s*([^\n;]+)", trigger, re.IGNORECASE)
@@ -369,9 +480,8 @@ class DispatchManager:
                     trigger_type = "topic"
                     topic = topic_m.group(1).strip()
                 else:
-                    date_m = re.search(r"(\d{4}-\d{2}-\d{2})", trigger)
-                    if date_m:
-                        due_date = date_m.group(1)
+                    due_date, due_time, due_tz, due_datetime_utc = parse_trigger_datetime(trigger)
+                    if due_date:
                         trigger_type = "date"
 
             what_m = re.search(r"-\s+\*\*what:\*\*\s*(.+?)(?=\n-\s+\*\*|\Z)", block, re.DOTALL | re.IGNORECASE)
@@ -394,17 +504,18 @@ class DispatchManager:
                 trigger_type=trigger_type,
                 topic=topic,
                 attachments=attachments,
+                due_time=due_time,
+                due_tz=due_tz,
+                due_datetime_utc=due_datetime_utc,
             ))
 
         return dispatches
 
     def get_pending_for(self, target: str = "oracle") -> List[Dispatch]:
-        """Get all pending dispatches matching target."""
         all_d = self.parse_dispatches()
         return [d for d in all_d if d.matches_target(target)]
 
     def get_due_for(self, target: str = "oracle", ignore_already_sent: bool = True) -> List[Dispatch]:
-        """Get dispatches that are due today or overdue (date triggers)."""
         pending = self.get_pending_for(target)
         due = [d for d in pending if d.is_due]
         if ignore_already_sent:
@@ -412,8 +523,6 @@ class DispatchManager:
         return due
 
     def format_discord_message(self, dispatch: Dispatch) -> str:
-        """Format a dispatch into a natural conversational message for Discord.
-        Strips internal implementation details, wikilinks, and metadata headers."""
         clean_what = clean_dispatch_for_message(dispatch.what)
         if clean_what:
             return clean_what
@@ -423,7 +532,6 @@ class DispatchManager:
         return clean_title
 
 
-# Module-level convenience singleton
 _manager = DispatchManager()
 
 def get_due_oracle_dispatches(dispatch_file: Optional[Path] = None) -> List[Dispatch]:
@@ -436,14 +544,37 @@ def mark_oracle_dispatch_sent(dispatch: Dispatch, channel_id: Optional[str] = No
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Dominion Dispatch Manager for Oracle")
-    parser.add_argument("action", choices=["list", "due", "show"], default="list", nargs="?")
-    parser.add_argument("--target", default="all", help="Target machine or service (default: all)")
+    parser = argparse.ArgumentParser(description="Dominion Dispatch Manager — Cross-machine requests tool")
+    parser.add_argument("action", choices=["list", "due", "show", "add", "schedule"], default="list", nargs="?")
+    parser.add_argument("--target", default="oracle", help="Target machine or service (default: oracle)")
+    parser.add_argument("--title", help="Dispatch title")
+    parser.add_argument("--trigger", help="Dispatch trigger condition (e.g. '2026-12-05 06:00 ICT' or 'topic: foo')")
+    parser.add_argument("--what", help="Full description of the dispatch task")
+    parser.add_argument("--from-node", "--from", dest="from_node", help="Source node/device ID (defaults to current hostname)")
+    parser.add_argument("--attach", nargs="*", default=[], help="Attachments (file paths)")
     parser.add_argument("--id", help="Dispatch ID for 'show' action")
     parser.add_argument("--file", help="Custom DISPATCH.md path")
     args = parser.parse_args()
 
     dm = DispatchManager(dispatch_path=Path(args.file) if args.file else None)
+
+    if args.action in ("add", "schedule"):
+        if not args.title or not args.trigger or not args.what:
+            print("Error: --title, --trigger, and --what are required for 'add/schedule'", file=sys.stderr)
+            sys.exit(1)
+        dispatch = dm.add_dispatch(
+            target=args.target,
+            title=args.title,
+            trigger=args.trigger,
+            what=args.what,
+            filed_from=args.from_node,
+            attachments=args.attach,
+        )
+        print(f"Scheduled dispatch: [{dispatch.id}] → {dispatch.target}: {dispatch.title}")
+        print(f"  Trigger: {dispatch.trigger}")
+        if dispatch.due_datetime_utc:
+            print(f"  Due (UTC): {dispatch.due_datetime_utc.isoformat()}")
+        return
 
     if args.action == "list":
         if args.target == "all":
@@ -455,6 +586,8 @@ def main():
             sent_tag = " [SENT]" if dm.is_dispatched(item.id) else ""
             if item.trigger_type == "topic":
                 due_tag = f" (Topic: {item.topic})"
+            elif item.due_time:
+                due_tag = f" (Due: {item.due_date} {item.due_time} {item.due_tz or ''})"
             elif item.due_date:
                 due_tag = f" (Due: {item.due_date})"
             else:
@@ -467,7 +600,8 @@ def main():
         items = dm.get_due_for(target)
         print(f"Due Dispatches for {target} ({len(items)}):")
         for item in items:
-            print(f" - [{item.id}] {item.title} (Due: {item.due_date})")
+            t_str = f"{item.due_date} {item.due_time}" if item.due_time else str(item.due_date)
+            print(f" - [{item.id}] {item.title} (Due: {t_str})")
 
     elif args.action == "show":
         items = dm.parse_dispatches()
