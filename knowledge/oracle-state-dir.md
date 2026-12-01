@@ -1,6 +1,6 @@
 # Oracle runtime state → ~/.local/oracle
 
-**Convention (2026-12-01):** every file Oracle\s runtime creates or mutates —
+**Convention (2026-12-01):** every file Oracle's runtime creates or mutates —
 session routing, dispatch logs, curiosity/routine/audit state, any future
 runtime-maintained file — lives in `~/.local/oracle/`, NOT in the `~/.ai` repo.
 The repo holds only version-controlled code, docs and the KB.
