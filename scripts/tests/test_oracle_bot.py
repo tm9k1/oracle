@@ -39,6 +39,35 @@ class TestOracleBotHelpers(unittest.TestCase):
         self.assertLessEqual(len(truncated), 1990)
         self.assertTrue(truncated.endswith("line4"))
 
+    def test_format_activity_label(self):
+        self.assertEqual(oracle_bot._format_activity_label(""), "")
+        self.assertEqual(oracle_bot._format_activity_label("done"), "")
+        self.assertEqual(oracle_bot._format_activity_label("generating"), "")
+        self.assertEqual(oracle_bot._format_activity_label("thinking"), "_💭 Thinking..._")
+        self.assertEqual(oracle_bot._format_activity_label("tool:run_command"), "_⚙️ running command..._")
+        self.assertEqual(oracle_bot._format_activity_label("tool:read_file"), "_⚙️ reading file..._")
+        self.assertEqual(oracle_bot._format_activity_label("tool:my_tool"), "_⚙️ my_tool..._")
+
+    def test_format_streaming_status(self):
+        # Empty text shows badge or thinking
+        self.assertEqual(oracle_bot._format_streaming_status("", "thinking"), "_💭 Thinking..._")
+        self.assertEqual(oracle_bot._format_streaming_status("", "tool:run_command"), "_⚙️ running command..._")
+        self.assertEqual(oracle_bot._format_streaming_status("", ""), "_💭 Thinking..._")
+
+        # Non-empty text with activity
+        res = oracle_bot._format_streaming_status("Here is what I found", "tool:search_web")
+        self.assertEqual(res, "Here is what I found\n\n_⚙️ searching web..._")
+
+        # Non-empty text when generating / done (no badge)
+        self.assertEqual(oracle_bot._format_streaming_status("Final text", "generating"), "Final text")
+        self.assertEqual(oracle_bot._format_streaming_status("Final text", "done"), "Final text")
+
+        # Long text with badge stays under 1990 chars
+        long_text = "abc\n" * 500
+        status_str = oracle_bot._format_streaming_status(long_text, "tool:run_command")
+        self.assertLessEqual(len(status_str), 1990)
+        self.assertTrue(status_str.endswith("_⚙️ running command..._"))
+
     def test_send_chunks_empty(self):
         res = asyncio.run(oracle_bot._send_chunks(MagicMock(), ""))
         self.assertEqual(res, [])
