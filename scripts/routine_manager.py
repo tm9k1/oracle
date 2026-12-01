@@ -26,6 +26,8 @@ class Routine:
     title: str
     target_time: str  # "HH:MM"
     message: str
+    target_date: Optional[str] = None  # "YYYY-MM-DD" for date-specific appointments / one-off events
+    advance_notice_days: int = 1  # Alert day before as well
     enabled: bool = True
 
     @property
@@ -38,8 +40,10 @@ class Routine:
 
     def is_due_now(self, now: Optional[datetime] = None, window_minutes: int = 15) -> bool:
         """
-        Check if routine is due within window_minutes of target_time today.
-        Allows catching a reminder if the bot was busy or checked within a short window.
+        Check if routine or appointment is due within window_minutes of target_time.
+        For appointments with target_date, matches on:
+        1. The appointment day itself (target_date == today).
+        2. Advance notice day (target_date - today == advance_notice_days).
         """
         if not self.enabled:
             return False
@@ -47,10 +51,44 @@ class Routine:
         if now is None:
             now = datetime.now()
 
+        # Date-specific appointment logic
+        if self.target_date:
+            try:
+                t_date = datetime.strptime(self.target_date, "%Y-%m-%d").date()
+                cur_date = now.date()
+                diff_days = (t_date - cur_date).days
+
+                is_target_day = (diff_days == 0)
+                is_advance_day = (self.advance_notice_days > 0 and diff_days == self.advance_notice_days)
+
+                if not (is_target_day or is_advance_day):
+                    return False
+            except Exception as e:
+                log.warning("Invalid target_date '%s' in routine %s: %s", self.target_date, self.id, e)
+                return False
+
         target_dt = now.replace(hour=self.hour, minute=self.minute, second=0, microsecond=0)
         diff_seconds = (now - target_dt).total_seconds()
 
         return 0 <= diff_seconds <= (window_minutes * 60)
+
+    def format_notification(self, now: Optional[datetime] = None) -> str:
+        """Format the notification message, adding advance notice banners if applicable."""
+        if now is None:
+            now = datetime.now()
+
+        if self.target_date:
+            try:
+                t_date = datetime.strptime(self.target_date, "%Y-%m-%d").date()
+                diff_days = (t_date - now.date()).days
+                if diff_days > 0:
+                    return f"🗓️ **Upcoming Appointment Notice** (In {diff_days} day{'s' if diff_days > 1 else ''})\n{self.message}"
+                elif diff_days == 0:
+                    return f"🚨 **Today's Appointment Reminder**\n{self.message}"
+            except Exception:
+                pass
+
+        return self.message
 
 
 class RoutineManager:
@@ -88,6 +126,8 @@ class RoutineManager:
                     title=item.get("title", ""),
                     target_time=item.get("time", "00:00"),
                     message=item.get("message", ""),
+                    target_date=item.get("date"),
+                    advance_notice_days=int(item.get("advance_notice_days", 1)),
                     enabled=item.get("enabled", True),
                 ))
             return routines
@@ -103,8 +143,9 @@ class RoutineManager:
         last_sent = state.get(routine_id, {}).get("last_sent_date")
         return last_sent == today_str
 
-    def mark_routine_sent(self, routine: Routine, channel_id: Optional[str] = None, message_id: Optional[int] = None) -> None:
-        now = datetime.now()
+    def mark_routine_sent(self, routine: Routine, channel_id: Optional[str] = None, message_id: Optional[int] = None, now: Optional[datetime] = None) -> None:
+        if now is None:
+            now = datetime.now()
         state = self.load_state()
         state[routine.id] = {
             "title": routine.title,

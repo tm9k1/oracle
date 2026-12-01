@@ -88,7 +88,7 @@ class TestRoutineManager(unittest.TestCase):
         dt = datetime(2026, 10, 6, 8, 2, 0)
 
         self.assertFalse(self.manager.is_sent_today(r1.id, dt))
-        self.manager.mark_routine_sent(r1, channel_id="123456", message_id=999)
+        self.manager.mark_routine_sent(r1, channel_id="123456", message_id=999, now=dt)
         self.assertTrue(self.manager.is_sent_today(r1.id, dt))
 
         # Next day should not be marked sent
@@ -102,9 +102,33 @@ class TestRoutineManager(unittest.TestCase):
         self.assertEqual(due[0].id, "noon-check")
 
         # Mark sent and check again
-        self.manager.mark_routine_sent(due[0])
+        self.manager.mark_routine_sent(due[0], now=dt)
         due_again = self.manager.get_due_routines(dt)
         self.assertEqual(len(due_again), 0)
+
+    def test_appointment_date_and_advance_notice(self):
+        appt = Routine(
+            id="cotton-vet-check",
+            title="Cotton Vet Appointment",
+            target_time="10:00",
+            target_date="2026-12-04",
+            advance_notice_days=1,
+            message="Anti-Rabies vaccination due.",
+            enabled=True
+        )
+        # Day of appointment at 10:05
+        day_of = datetime(2026, 12, 4, 10, 5, 0)
+        self.assertTrue(appt.is_due_now(day_of))
+        self.assertIn("Today's Appointment Reminder", appt.format_notification(day_of))
+
+        # 1 day before appointment at 10:05 (advance notice)
+        day_before = datetime(2026, 12, 3, 10, 5, 0)
+        self.assertTrue(appt.is_due_now(day_before))
+        self.assertIn("Upcoming Appointment Notice", appt.format_notification(day_before))
+
+        # 2 days before appointment (not due)
+        two_days_before = datetime(2026, 12, 2, 10, 5, 0)
+        self.assertFalse(appt.is_due_now(two_days_before))
 
 
 if __name__ == "__main__":

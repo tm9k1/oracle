@@ -4,34 +4,43 @@
     "title": "Cotton Meal 1 (Breakfast)",
     "time": "08:00",
     "message": "🍼 **Cotton Feeding Reminder** (Meal 1/5 — 08:00 AM)\n0.5 scoop (half scoop) Vet-o-Lac slurry in lukewarm water.",
-    "enabled": true
+    "enabled": false
   },
   {
     "id": "cotton-feed-2",
     "title": "Cotton Meal 2 (Lunch)",
     "time": "12:00",
     "message": "🍼 **Cotton Feeding Reminder** (Meal 2/5 — 12:00 PM)\n0.5 scoop (half scoop) Vet-o-Lac slurry in lukewarm water.",
-    "enabled": true
+    "enabled": false
   },
   {
     "id": "cotton-feed-3",
     "title": "Cotton Meal 3 (Afternoon)",
     "time": "16:00",
     "message": "🍼 **Cotton Feeding Reminder** (Meal 3/5 — 04:00 PM)\n0.5 scoop (half scoop) Vet-o-Lac slurry in lukewarm water.",
-    "enabled": true
+    "enabled": false
   },
   {
     "id": "cotton-feed-4",
     "title": "Cotton Meal 4 (Dinner)",
     "time": "20:00",
     "message": "🍼 **Cotton Feeding Reminder** (Meal 4/5 — 08:00 PM)\n0.5 scoop (half scoop) Vet-o-Lac slurry in lukewarm water.",
-    "enabled": true
+    "enabled": false
   },
   {
     "id": "cotton-feed-5",
     "title": "Cotton Meal 5 (Bedtime)",
     "time": "00:00",
     "message": "🍼 **Cotton Feeding Reminder** (Meal 5/5 — 12:00 AM Midnight)\n0.5 scoop (half scoop) Vet-o-Lac slurry before sleep.",
+    "enabled": false
+  },
+  {
+    "id": "cotton-appt-rabies-kennel",
+    "title": "Cotton Vet Visit: Anti-Rabies & Kennel Cough Vaccines",
+    "date": "2026-12-04",
+    "time": "10:00",
+    "advance_notice_days": 1,
+    "message": "🐾 **Cotton Vet Appointment**\n• **When:** Friday, 4th December 2026 at 10:00 AM\n• **Procedures:** Anti-Rabies (1st dose) & Kennel Cough (Bordetella, 1st dose)\n• **Clinic:** OscarHeaven Pet Hospital, Sector 16 Rohini\n• **Billing:** Prepaid (covered under initial onboarding package)",
     "enabled": true
   }
 ]
