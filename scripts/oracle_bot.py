@@ -14,11 +14,13 @@ import sys
 import tempfile
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import discord
+
+_startup_time = datetime.now(timezone.utc)
 
 def _get_home_slug() -> str:
     return str(Path.home()).replace("\\", "-").replace("/", "-").replace(":", "")
@@ -1239,6 +1241,22 @@ bot = discord.Client(intents=intents)
 
 sessions: dict = {}
 pending: dict = {}
+_processed_msg_ids: set[int] = set()
+
+def _init_processed_msg_ids():
+    global _processed_msg_ids
+    for s in sessions.values():
+        mid = s.get("last_user_msg_id")
+        if mid and str(mid).isdigit():
+            _processed_msg_ids.add(int(mid))
+
+def _is_sent_before_startup(msg: discord.Message) -> bool:
+    created = getattr(msg, "created_at", None)
+    if created is None:
+        return True
+    if getattr(created, "tzinfo", None) is not None:
+        return created < _startup_time
+    return created < _startup_time.replace(tzinfo=None)
 
 def _fmt_elapsed(seconds: float) -> str:
     if seconds < 60: return f"{int(seconds)}s"
@@ -1360,11 +1378,11 @@ async def _handle_safe_word_restart(message: discord.Message, channel_id: str):
 async def _dispatch_with_reactions(message: discord.Message, channel, user_text: str, session_id: Optional[str], channel_id: str):
     await _react(message, "👀")
     try:
-        await _dispatch(channel, user_text, session_id, channel_id)
+        await _dispatch(channel, user_text, session_id, channel_id, user_message_id=str(message.id))
     finally:
         await _react_done(message)
 
-async def _dispatch(channel, user_text: str, session_id: Optional[str], channel_id: str):
+async def _dispatch(channel, user_text: str, session_id: Optional[str], channel_id: str, user_message_id: Optional[str] = None):
     now = time.time()
     existing = sessions.get(channel_id, {})
 
@@ -1375,6 +1393,7 @@ async def _dispatch(channel, user_text: str, session_id: Optional[str], channel_
         "pending_prompt": user_text,
         "msg_ids": existing.get("msg_ids", []),
         "previous_session": existing.get("previous_session"),
+        "last_user_msg_id": user_message_id or existing.get("last_user_msg_id"),
     }
     save_sessions(sessions)
 
@@ -1488,6 +1507,7 @@ async def _dispatch(channel, user_text: str, session_id: Optional[str], channel_
         "pending_prompt": None,
         "msg_ids": (existing.get("msg_ids", []) + sent_ids)[-20:],
         "previous_session": existing.get("previous_session"),
+        "last_user_msg_id": user_message_id or existing.get("last_user_msg_id"),
     }
     save_sessions(sessions)
     await _update_presence()
@@ -1581,6 +1601,97 @@ async def _resume_interrupted():
         except Exception as e:
             log.error("failed to resume channel %s: %s", channel_id, e)
 
+async def _catch_up_offline_messages():
+    """
+    On bootup, inspect DM channels with allowed users for messages sent while
+    Oracle was offline and process them in chronological order.
+    """
+    try:
+        app = await bot.application_info()
+        owner = app.owner
+        candidate_channels: list[discord.DMChannel] = []
+
+        try:
+            owner_dm = await owner.create_dm()
+            candidate_channels.append(owner_dm)
+        except Exception as e:
+            log.warning("Could not create owner DM for offline catchup: %s", e)
+
+        for uid in ALLOWED_IDS:
+            if uid == owner.id:
+                continue
+            try:
+                u = bot.get_user(uid) or await bot.fetch_user(uid)
+                if u and not getattr(u, "bot", False):
+                    u_dm = await u.create_dm()
+                    if u_dm.id not in [c.id for c in candidate_channels]:
+                        candidate_channels.append(u_dm)
+            except Exception as e:
+                log.warning("Could not get DM channel for user %s: %s", uid, e)
+
+        for cid_str in list(sessions.keys()):
+            if cid_str.isdigit():
+                cid = int(cid_str)
+                if cid not in [c.id for c in candidate_channels]:
+                    try:
+                        ch = bot.get_channel(cid) or await bot.fetch_channel(cid)
+                        if isinstance(ch, discord.DMChannel):
+                            candidate_channels.append(ch)
+                    except Exception as e:
+                        log.debug("Could not fetch session channel %s: %s", cid_str, e)
+
+        for channel in candidate_channels:
+            channel_id = str(channel.id)
+            session = sessions.get(channel_id, {})
+            last_msg_id = session.get("last_user_msg_id")
+            last_msg_id_int = int(last_msg_id) if last_msg_id and str(last_msg_id).isdigit() else None
+
+            unprocessed_messages: list[discord.Message] = []
+            try:
+                async for msg in channel.history(limit=50):
+                    # If this message was sent by the bot:
+                    if msg.author == bot.user:
+                        if _is_sent_before_startup(msg):
+                            break
+                        continue
+
+                    # Stop if message has already been processed in memory
+                    if msg.id in _processed_msg_ids:
+                        break
+
+                    # Stop if message ID is at or before last persisted user message
+                    if last_msg_id_int and msg.id <= last_msg_id_int:
+                        break
+
+                    # Stop if bot already reacted to this message
+                    if any(getattr(r, "me", False) for r in getattr(msg, "reactions", [])):
+                        break
+
+                    # Skip bots or unauthorized senders
+                    if getattr(msg.author, "bot", False) or msg.author.id not in ALLOWED_IDS:
+                        continue
+
+                    unprocessed_messages.append(msg)
+            except Exception as e:
+                log.error("Error scanning history for channel %s: %s", channel_id, e)
+                continue
+
+            if not unprocessed_messages:
+                continue
+
+            # Oldest first so messages are processed in chronological order
+            unprocessed_messages.reverse()
+            log.info("Found %d offline message(s) in channel %s to catch up", len(unprocessed_messages), channel_id)
+
+            for msg in unprocessed_messages:
+                log.info("Catching up offline message %s from %s: %r", msg.id, msg.author, msg.content[:100])
+                try:
+                    await on_message(msg)
+                except Exception as e:
+                    log.error("Error processing offline message %s: %s", msg.id, e)
+    except Exception as e:
+        log.error("Error in _catch_up_offline_messages: %s", e)
+
 @bot.event
 async def on_ready():
     log.info("Oracle online as %s (id=%s) with backend: %s", bot.user, bot.user.id if bot.user else "-", ai_backend.name)
@@ -1637,6 +1748,9 @@ async def on_ready():
                 log.warning("Error handling restart pending file: %s", re)
                 RESTART_PENDING_FILE.unlink(missing_ok=True)
 
+        # Catch up any offline messages sent while Oracle was down
+        await _catch_up_offline_messages()
+
         global _model_checker_task
         if _model_checker_task is None or _model_checker_task.done():
             _model_checker_task = asyncio.create_task(_daily_model_upgrade_checker(dm))
@@ -1667,7 +1781,28 @@ async def on_message(message: discord.Message):
         log.warning("Message from unauthorized user: %s (id=%s) — ignored. ALLOWED_IDS=%s", message.author, message.author.id, ALLOWED_IDS)
         return
 
+    if message.id in _processed_msg_ids:
+        log.debug("Message %s already processed or in-flight; skipping duplicate", message.id)
+        return
+    _processed_msg_ids.add(message.id)
+    if len(_processed_msg_ids) > 1000:
+        _processed_msg_ids.intersection_update(list(_processed_msg_ids)[-500:])
+
     channel_id = str(message.channel.id)
+    if channel_id in sessions:
+        sessions[channel_id]["last_user_msg_id"] = str(message.id)
+    else:
+        sessions[channel_id] = {
+            "session_id": None,
+            "last_active": time.time(),
+            "started_at": time.time(),
+            "pending_prompt": None,
+            "msg_ids": [],
+            "previous_session": None,
+            "last_user_msg_id": str(message.id),
+        }
+    save_sessions(sessions)
+
     user_text = _strip_mention(message.content)
 
     # ── Inbound attachments (images, docs, files) ───────────────────────────
@@ -1750,6 +1885,7 @@ async def on_message(message: discord.Message):
                     "started_at": cur_s.get("started_at"),
                     "transcript_path": _transcript_path(old_cur_sid),
                 } if old_cur_sid else None,
+                "last_user_msg_id": cur_s.get("last_user_msg_id"),
             }
             save_sessions(sessions)
             await _update_presence()
@@ -1778,6 +1914,7 @@ async def on_message(message: discord.Message):
             "pending_prompt": None,
             "msg_ids": [],
             "previous_session": prev_info,
+            "last_user_msg_id": (old_s or {}).get("last_user_msg_id"),
         }
         pending.pop(channel_id, None)
         save_sessions(sessions)
@@ -1900,6 +2037,7 @@ async def on_message(message: discord.Message):
                 "pending_prompt": None,
                 "msg_ids": [],
                 "previous_session": prev_info,
+                "last_user_msg_id": (session or {}).get("last_user_msg_id"),
             }
             save_sessions(sessions)
             await _update_presence()
@@ -1934,7 +2072,8 @@ async def on_message(message: discord.Message):
 
 if __name__ == "__main__":
     sessions.update(load_sessions())
-    log.info("Loaded %d persisted sessions", len(sessions))
+    _init_processed_msg_ids()
+    log.info("Loaded %d persisted sessions (%d processed message IDs)", len(sessions), len(_processed_msg_ids))
 
     env: dict[str, str] = {}
     env_file = AI_DIR / ".env"

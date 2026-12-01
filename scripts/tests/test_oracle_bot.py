@@ -2,7 +2,9 @@
 Unit and functional tests for Oracle Discord bot.
 """
 import asyncio
+from datetime import timedelta
 import json
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -157,9 +159,11 @@ class TestPresenceManagement(unittest.IsolatedAsyncioTestCase):
         with patch.object(oracle_bot.bot, "application_info", AsyncMock(return_value=mock_app)), \
              patch.object(oracle_bot, "ai_backend", mock_backend), \
              patch.object(oracle_bot, "_update_presence", new_callable=AsyncMock) as mock_update_pres, \
-             patch.object(oracle_bot, "_resume_interrupted", new_callable=AsyncMock):
+             patch.object(oracle_bot, "_resume_interrupted", new_callable=AsyncMock), \
+             patch.object(oracle_bot, "_catch_up_offline_messages", new_callable=AsyncMock) as mock_catchup:
             await oracle_bot.on_ready()
             mock_update_pres.assert_called_once_with(oracle_bot.discord.Status.online)
+            mock_catchup.assert_called_once()
             mock_dm.send.assert_not_called()
 
 
@@ -209,6 +213,7 @@ class TestImageAndAttachmentFeatures(unittest.IsolatedAsyncioTestCase):
         mock_msg.reference = None
 
         with patch.object(oracle_bot, "ALLOWED_IDS", {123456789012345678}), \
+             patch("oracle_bot.save_sessions"), \
              patch.object(oracle_bot, "_dispatch_with_reactions", new_callable=AsyncMock) as mock_dispatch:
             await oracle_bot.on_message(mock_msg)
             mock_att.save.assert_called_once()
@@ -240,6 +245,7 @@ class TestImageAndAttachmentFeatures(unittest.IsolatedAsyncioTestCase):
         }
 
         with patch.object(oracle_bot, "ALLOWED_IDS", {123456789012345678}), \
+             patch("oracle_bot.save_sessions"), \
              patch.object(oracle_bot, "_dispatch_with_reactions", new_callable=AsyncMock) as mock_dispatch:
             await oracle_bot.on_message(mock_msg)
             mock_dispatch.assert_called_once()
@@ -279,12 +285,307 @@ class TestImageAndAttachmentFeatures(unittest.IsolatedAsyncioTestCase):
             }
         }
 
-        with patch.object(oracle_bot, "ALLOWED_IDS", {123456789012345678}):
+        with patch.object(oracle_bot, "ALLOWED_IDS", {123456789012345678}), \
+             patch("oracle_bot.save_sessions"):
             await oracle_bot.on_message(mock_msg)
             self.assertEqual(oracle_bot.sessions[chan_id]["session_id"], "prev-session-xyz")
             self.assertEqual(oracle_bot.sessions[chan_id]["previous_session"]["session_id"], "current-session-abc")
             mock_msg.channel.send.assert_called_once()
             self.assertIn("Reloaded previous session", mock_msg.channel.send.call_args[0][0])
+
+
+class TestOfflineMessageCatchup(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.test_sessions_file = Path(self.tmp_dir.name) / "sessions.json"
+        self._sessions_patch = patch.object(oracle_bot, "SESSIONS_FILE", self.test_sessions_file)
+        self._sessions_patch.start()
+        oracle_bot.sessions.clear()
+        oracle_bot._processed_msg_ids.clear()
+
+    def tearDown(self):
+        self._sessions_patch.stop()
+        self.tmp_dir.cleanup()
+        oracle_bot.sessions.clear()
+        oracle_bot._processed_msg_ids.clear()
+
+    def test_is_sent_before_startup(self):
+        now = oracle_bot._startup_time
+        msg_before = MagicMock()
+        msg_before.created_at = now - timedelta(minutes=5)
+        self.assertTrue(oracle_bot._is_sent_before_startup(msg_before))
+
+        msg_after = MagicMock()
+        msg_after.created_at = now + timedelta(minutes=5)
+        self.assertFalse(oracle_bot._is_sent_before_startup(msg_after))
+
+        msg_naive = MagicMock()
+        msg_naive.created_at = (now - timedelta(minutes=5)).replace(tzinfo=None)
+        self.assertTrue(oracle_bot._is_sent_before_startup(msg_naive))
+
+        msg_none = MagicMock()
+        msg_none.created_at = None
+        self.assertTrue(oracle_bot._is_sent_before_startup(msg_none))
+
+    async def test_catch_up_offline_messages_in_chronological_order(self):
+        bot_user = MagicMock()
+        bot_user.id = 999
+        bot_user.bot = True
+
+        owner_user = MagicMock()
+        owner_user.id = 1111
+        owner_user.bot = False
+
+        m1 = MagicMock()
+        m1.id = 100
+        m1.author = bot_user
+        m1.created_at = oracle_bot._startup_time - timedelta(minutes=10)
+        m1.reactions = []
+
+        m2 = MagicMock()
+        m2.id = 200
+        m2.author = owner_user
+        m2.content = "offline prompt 1"
+        m2.created_at = oracle_bot._startup_time - timedelta(minutes=5)
+        m2.reactions = []
+
+        m3 = MagicMock()
+        m3.id = 300
+        m3.author = owner_user
+        m3.content = "offline prompt 2"
+        m3.created_at = oracle_bot._startup_time - timedelta(minutes=2)
+        m3.reactions = []
+
+        # History is newest first: m3, m2, m1
+        messages = [m3, m2, m1]
+
+        def _history(limit=50):
+            async def _gen():
+                for m in messages:
+                    yield m
+            return _gen()
+
+        mock_dm = MagicMock(spec=oracle_bot.discord.DMChannel)
+        mock_dm.id = 12345
+        mock_dm.history = MagicMock(side_effect=_history)
+
+        mock_owner = MagicMock()
+        mock_owner.id = 1111
+        mock_owner.create_dm = AsyncMock(return_value=mock_dm)
+
+        mock_app = MagicMock()
+        mock_app.owner = mock_owner
+
+        processed_order = []
+        async def fake_on_message(msg):
+            processed_order.append(msg.id)
+
+        with patch.object(oracle_bot.bot, "application_info", AsyncMock(return_value=mock_app)), \
+             patch.object(type(oracle_bot.bot), "user", new_callable=PropertyMock(return_value=bot_user)), \
+             patch.object(oracle_bot, "ALLOWED_IDS", {1111}), \
+             patch.object(oracle_bot, "on_message", side_effect=fake_on_message):
+            await oracle_bot._catch_up_offline_messages()
+
+        # Must process in chronological order (m2 first, then m3)
+        self.assertEqual(processed_order, [200, 300])
+
+    async def test_catch_up_stops_at_bot_message(self):
+        bot_user = MagicMock()
+        bot_user.id = 999
+        bot_user.bot = True
+
+        m1 = MagicMock()
+        m1.id = 100
+        m1.author = bot_user
+        m1.created_at = oracle_bot._startup_time - timedelta(minutes=5)
+        m1.reactions = []
+
+        messages = [m1]
+
+        def _history(limit=50):
+            async def _gen():
+                for m in messages:
+                    yield m
+            return _gen()
+
+        mock_dm = MagicMock(spec=oracle_bot.discord.DMChannel)
+        mock_dm.id = 12345
+        mock_dm.history = MagicMock(side_effect=_history)
+
+        mock_owner = MagicMock()
+        mock_owner.id = 1111
+        mock_owner.create_dm = AsyncMock(return_value=mock_dm)
+
+        mock_app = MagicMock()
+        mock_app.owner = mock_owner
+
+        with patch.object(oracle_bot.bot, "application_info", AsyncMock(return_value=mock_app)), \
+             patch.object(type(oracle_bot.bot), "user", new_callable=PropertyMock(return_value=bot_user)), \
+             patch.object(oracle_bot, "ALLOWED_IDS", {1111}), \
+             patch.object(oracle_bot, "on_message", new_callable=AsyncMock) as mock_on_message:
+            await oracle_bot._catch_up_offline_messages()
+            mock_on_message.assert_not_called()
+
+    async def test_catch_up_skips_post_startup_bot_messages(self):
+        bot_user = MagicMock()
+        bot_user.id = 999
+        bot_user.bot = True
+
+        owner_user = MagicMock()
+        owner_user.id = 1111
+        owner_user.bot = False
+
+        # m3: bot message sent at/after startup (e.g. restart announcement)
+        m3 = MagicMock()
+        m3.id = 300
+        m3.author = bot_user
+        m3.created_at = oracle_bot._startup_time + timedelta(seconds=2)
+        m3.reactions = []
+
+        # m2: user message sent while offline
+        m2 = MagicMock()
+        m2.id = 200
+        m2.author = owner_user
+        m2.created_at = oracle_bot._startup_time - timedelta(minutes=5)
+        m2.reactions = []
+
+        # m1: bot message sent before offline
+        m1 = MagicMock()
+        m1.id = 100
+        m1.author = bot_user
+        m1.created_at = oracle_bot._startup_time - timedelta(minutes=10)
+        m1.reactions = []
+
+        messages = [m3, m2, m1]
+
+        def _history(limit=50):
+            async def _gen():
+                for m in messages:
+                    yield m
+            return _gen()
+
+        mock_dm = MagicMock(spec=oracle_bot.discord.DMChannel)
+        mock_dm.id = 12345
+        mock_dm.history = MagicMock(side_effect=_history)
+
+        mock_owner = MagicMock()
+        mock_owner.id = 1111
+        mock_owner.create_dm = AsyncMock(return_value=mock_dm)
+
+        mock_app = MagicMock()
+        mock_app.owner = mock_owner
+
+        processed = []
+        async def fake_on_message(msg):
+            processed.append(msg.id)
+
+        with patch.object(oracle_bot.bot, "application_info", AsyncMock(return_value=mock_app)), \
+             patch.object(type(oracle_bot.bot), "user", new_callable=PropertyMock(return_value=bot_user)), \
+             patch.object(oracle_bot, "ALLOWED_IDS", {1111}), \
+             patch.object(oracle_bot, "on_message", side_effect=fake_on_message):
+            await oracle_bot._catch_up_offline_messages()
+
+        self.assertEqual(processed, [200])
+
+    async def test_catch_up_stops_at_bot_reaction(self):
+        owner_user = MagicMock()
+        owner_user.id = 1111
+        owner_user.bot = False
+
+        rx = MagicMock()
+        rx.me = True
+
+        m1 = MagicMock()
+        m1.id = 200
+        m1.author = owner_user
+        m1.reactions = [rx]
+
+        messages = [m1]
+
+        def _history(limit=50):
+            async def _gen():
+                for m in messages:
+                    yield m
+            return _gen()
+
+        mock_dm = MagicMock(spec=oracle_bot.discord.DMChannel)
+        mock_dm.id = 12345
+        mock_dm.history = MagicMock(side_effect=_history)
+
+        mock_owner = MagicMock()
+        mock_owner.id = 1111
+        mock_owner.create_dm = AsyncMock(return_value=mock_dm)
+
+        mock_app = MagicMock()
+        mock_app.owner = mock_owner
+
+        with patch.object(oracle_bot.bot, "application_info", AsyncMock(return_value=mock_app)), \
+             patch.object(oracle_bot, "ALLOWED_IDS", {1111}), \
+             patch.object(oracle_bot, "on_message", new_callable=AsyncMock) as mock_on_message:
+            await oracle_bot._catch_up_offline_messages()
+            mock_on_message.assert_not_called()
+
+    async def test_catch_up_stops_at_persisted_last_user_msg_id(self):
+        owner_user = MagicMock()
+        owner_user.id = 1111
+        owner_user.bot = False
+
+        oracle_bot.sessions["12345"] = {"last_user_msg_id": "200"}
+
+        m1 = MagicMock()
+        m1.id = 200
+        m1.author = owner_user
+        m1.reactions = []
+
+        messages = [m1]
+
+        def _history(limit=50):
+            async def _gen():
+                for m in messages:
+                    yield m
+            return _gen()
+
+        mock_dm = MagicMock(spec=oracle_bot.discord.DMChannel)
+        mock_dm.id = 12345
+        mock_dm.history = MagicMock(side_effect=_history)
+
+        mock_owner = MagicMock()
+        mock_owner.id = 1111
+        mock_owner.create_dm = AsyncMock(return_value=mock_dm)
+
+        mock_app = MagicMock()
+        mock_app.owner = mock_owner
+
+        with patch.object(oracle_bot.bot, "application_info", AsyncMock(return_value=mock_app)), \
+             patch.object(oracle_bot, "ALLOWED_IDS", {1111}), \
+             patch.object(oracle_bot, "on_message", new_callable=AsyncMock) as mock_on_message:
+            await oracle_bot._catch_up_offline_messages()
+            mock_on_message.assert_not_called()
+
+    async def test_on_message_deduplication_and_last_user_msg_id(self):
+        mock_msg = MagicMock()
+        mock_msg.id = 777
+        mock_msg.author = MagicMock()
+        mock_msg.author.bot = False
+        mock_msg.author.id = 1111
+        mock_msg.channel = MagicMock(spec=oracle_bot.discord.DMChannel)
+        mock_msg.channel.id = 12345
+        mock_msg.content = "Test message"
+        mock_msg.attachments = []
+        mock_msg.reference = None
+
+        with patch.object(oracle_bot, "ALLOWED_IDS", {1111}), \
+             patch.object(oracle_bot, "_dispatch_with_reactions", new_callable=AsyncMock) as mock_dispatch:
+            # First call
+            await oracle_bot.on_message(mock_msg)
+            self.assertEqual(mock_dispatch.call_count, 1)
+            self.assertIn(777, oracle_bot._processed_msg_ids)
+            self.assertEqual(oracle_bot.sessions["12345"]["last_user_msg_id"], "777")
+
+            # Duplicate call with same message ID
+            await oracle_bot.on_message(mock_msg)
+            # Should NOT dispatch again
+            self.assertEqual(mock_dispatch.call_count, 1)
 
 
 if __name__ == "__main__":
