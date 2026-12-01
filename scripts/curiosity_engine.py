@@ -252,8 +252,20 @@ class DominionSurveyor:
         clean_title = clean_markdown_links(title)
 
         b_lower = bullet.lower()
-        if "other details — not recorded" in b_lower or "details not recorded" in b_lower:
-            return f"Quick check on {clean_title}: what is its current status or primary role right now?", f"sparse-{entity_id}"
+        if "other details — not recorded" in b_lower or "details not recorded" in b_lower or "further details" in b_lower or "not recorded" in b_lower:
+            # Never bundle multiple topics or quote negative placeholders. Pick a single low-friction attribute.
+            paren_match = re.search(r"\(([^)]+)\)", bullet)
+            if paren_match:
+                items = [x.strip() for x in paren_match.group(1).split(",")]
+                first_item = items[0].lower()
+                if "occupation" in first_item or "work" in first_item:
+                    return f"Quick one on {clean_title} — what field or work is he in?", qid
+                elif "contact" in first_item:
+                    return f"Quick one on {clean_title} — do you have a primary phone or contact for him?", qid
+                elif "city" in first_item or "location" in first_item:
+                    return f"Quick one on {clean_title} — what city is he based in?", qid
+                return f"Quick one on {clean_title} — what is his {first_item}?", qid
+            return f"Quick check on {clean_title}: what is its primary role right now?", f"sparse-{entity_id}"
 
         # Extract bold topic prefix if present (e.g. **UPS load:** ...)
         prefix = ""
@@ -311,12 +323,16 @@ class DominionSurveyor:
         if bullet.endswith("?"):
             return f"Regarding {clean_title}: {bullet.rstrip('?')}?", qid
 
+        # Clean trailing placeholders like '— all TBD', '— not recorded', etc.
+        body_clean = re.sub(r"—\s*(?:all\s*)?tbd.*", "", body_clean, flags=re.IGNORECASE).strip()
+        body_clean = re.sub(r"—\s*not\s*recorded.*", "", body_clean, flags=re.IGNORECASE).strip()
+
         # Topic prefix present
         if prefix:
             return f"For {clean_title} ({prefix}): is this an active decision right now, or resolved?", qid
 
         # Concise binary status check fallback
-        return f"For {clean_title}: is \"{body_clean}\" still an open item, or has it already been sorted out?", qid
+        return f"For {clean_title}: is {body_clean} still an open item, or has that been sorted out?", qid
 
     def _entity_specific_probes(self, entity_id: str, title: str, content: str) -> List[CuriosityQuestion]:
         """Targeted inquiries for key entities."""
@@ -327,7 +343,7 @@ class DominionSurveyor:
                     id="father-house-improvements",
                     topic="father",
                     target_file="entities/father.md",
-                    question="Dominion notes your father is involved in house improvements. How is that project progressing lately, or what other things is he working on?",
+                    question="Quick check on your father's house improvements — is that project still actively going on or wrapped up?",
                     context="Father house improvements",
                     category="family",
                 )
@@ -338,7 +354,7 @@ class DominionSurveyor:
                     id="mother-rental-updates",
                     topic="mother",
                     target_file="entities/mother.md",
-                    question="Dominion records your mother managing rental properties. Any recent updates on tenants or property matters you'd like captured?",
+                    question="Quick check on rental properties — did February rents bump up as planned, or any tenant change?",
                     context="Mother rental property management",
                     category="family",
                 )
@@ -349,8 +365,8 @@ class DominionSurveyor:
                     id="brother-updates",
                     topic="brother",
                     target_file="entities/brother.md",
-                    question="How is your brother doing lately? Anything new in his work or life that Dominion should keep note of?",
-                    context="Brother life updates",
+                    question="Quick one on bhaiya (Nikhil) — what city is he currently based in?",
+                    context="Brother location",
                     category="family",
                 )
             )
@@ -360,8 +376,8 @@ class DominionSurveyor:
                     id="sister-updates",
                     topic=entity_id,
                     target_file=f"entities/{entity_id}.md",
-                    question="How is your sister doing? Any family gatherings or news on her side lately?",
-                    context="Sister life updates",
+                    question="Quick check on didi (Nidhi) — what city is she currently living in?",
+                    context="Sister location",
                     category="family",
                 )
             )
