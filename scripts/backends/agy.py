@@ -297,6 +297,8 @@ class AgyBackend(BaseAIBackend):
             "activity": "thinking",
             "session_id": session_id or "",
             "done": False,
+            "timed_out": False,
+            "timeout_reason": "",
             "usage": {},
             "raw_result": {},
             "error": None,
@@ -307,16 +309,65 @@ class AgyBackend(BaseAIBackend):
                 await asyncio.sleep(self.edit_interval)
                 if state["done"]:
                     break
-                if periodic_status_callback and state["text"]:
+                if periodic_status_callback and (state["text"] or state["activity"]):
                     try:
                         await periodic_status_callback(state["text"], state["activity"])
                     except Exception as e:
                         log.debug("periodic updater callback error: %s", e)
 
+        last_activity = time.time()
+        start_time = time.time()
+        max_turn_seconds = max(self.timeout_seconds * 4, 7200)
+
+        reader_task: Optional[asyncio.Task] = None
+
+        check_interval = min(2.0, max(0.05, self.timeout_seconds / 4))
+
+        async def watchdog():
+            while not state["done"]:
+                await asyncio.sleep(check_interval)
+                if state["done"]:
+                    break
+                now = time.time()
+                idle = now - last_activity
+                total = now - start_time
+                if idle > self.timeout_seconds:
+                    log.warning(
+                        "agy stream idle timeout: no activity from proc for %ds (limit %ds)",
+                        int(idle),
+                        self.timeout_seconds,
+                    )
+                    state["timed_out"] = True
+                    state["timeout_reason"] = f"idle timeout (no activity for {self.timeout_seconds}s)"
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    if reader_task and not reader_task.done():
+                        reader_task.cancel()
+                    break
+                if total > max_turn_seconds:
+                    log.warning(
+                        "agy stream max turn duration exceeded: %ds > %ds",
+                        int(total),
+                        max_turn_seconds,
+                    )
+                    state["timed_out"] = True
+                    state["timeout_reason"] = f"maximum turn duration exceeded ({max_turn_seconds}s)"
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    if reader_task and not reader_task.done():
+                        reader_task.cancel()
+                    break
+
         async def event_reader():
+            nonlocal last_activity
             if not proc.stdout:
                 return
             async for raw in proc.stdout:
+                last_activity = time.time()
                 line = raw.decode().strip()
                 if not line:
                     continue
@@ -377,20 +428,22 @@ class AgyBackend(BaseAIBackend):
                     state["activity"] = "done"
 
         updater = asyncio.create_task(periodic_updater())
-        timed_out = False
+        watchdog_task = asyncio.create_task(watchdog())
+        reader_task = asyncio.create_task(event_reader())
+
         try:
-            await asyncio.wait_for(event_reader(), timeout=self.timeout_seconds)
-        except asyncio.TimeoutError:
-            timed_out = True
-            proc.kill()
+            await reader_task
+        except asyncio.CancelledError:
+            pass
         finally:
             state["done"] = True
+            watchdog_task.cancel()
             updater.cancel()
 
         await proc.wait()
 
-        if timed_out:
-            raise RuntimeError(f"agy stream timed out after {self.timeout_seconds}s")
+        if state.get("timed_out"):
+            raise RuntimeError(f"agy stream timed out: {state.get('timeout_reason', 'timeout')}")
 
         stderr = ""
         if proc.stderr:

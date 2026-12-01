@@ -194,6 +194,53 @@ class TestAgyBackend(unittest.IsolatedAsyncioTestCase):
         self.assertIn("tool:run_command", activities)
         self.assertIn("thinking", activities)
 
+    async def test_stream_turn_idle_timeout(self):
+        backend = AgyBackend(model="gemini-3.7-flash-high", timeout_seconds=0.2)
+        mock_proc = MagicMock()
+        mock_proc.returncode = -9
+        mock_proc.wait = AsyncMock(return_value=-9)
+        mock_proc.kill = MagicMock()
+
+        async def hanging_iter():
+            await asyncio.sleep(5)
+            yield b""
+
+        mock_proc.stdout = hanging_iter()
+        mock_proc.stderr = MagicMock()
+        mock_proc.stderr.read = AsyncMock(return_value=b"")
+
+        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=mock_proc)):
+            with self.assertRaises(RuntimeError) as ctx:
+                await backend.stream_turn("hi")
+            self.assertIn("timed out", str(ctx.exception))
+            self.assertIn("idle timeout", str(ctx.exception))
+        mock_proc.kill.assert_called()
+
+    async def test_stream_turn_activity_resets_idle(self):
+        backend = AgyBackend(model="gemini-3.7-flash-high", timeout_seconds=0.25)
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        mock_proc.wait = AsyncMock(return_value=0)
+        mock_proc.kill = MagicMock()
+
+        # Total duration is 0.3s (> 0.25s), but events arrive every 0.1s
+        async def active_iter():
+            await asyncio.sleep(0.1)
+            yield b'{"event":"step_update","step_update":{"conversation_id":"c1","step_type":"tool","tool_name":"run_command","state":"ACTIVE"}}\n'
+            await asyncio.sleep(0.1)
+            yield b'{"event":"step_update","step_update":{"conversation_id":"c1","step_type":"agent_response","text_delta":"Done!"}}\n'
+            await asyncio.sleep(0.1)
+            yield b'{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"Done!"}}\n'
+
+        mock_proc.stdout = active_iter()
+        mock_proc.stderr = MagicMock()
+        mock_proc.stderr.read = AsyncMock(return_value=b"")
+
+        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=mock_proc)):
+            res = await backend.stream_turn("hi")
+            self.assertEqual(res.result, "Done!")
+        mock_proc.kill.assert_not_called()
+
 
 class TestClaudeCliBackend(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -213,6 +260,28 @@ class TestClaudeCliBackend(unittest.IsolatedAsyncioTestCase):
         )
         frac = self.backend.get_context_fraction(res)
         self.assertAlmostEqual(frac, 0.6, places=2)
+
+    async def test_stream_turn_idle_timeout(self):
+        backend = ClaudeCliBackend(model="sonnet", timeout_seconds=0.2)
+        mock_proc = MagicMock()
+        mock_proc.returncode = -9
+        mock_proc.wait = AsyncMock(return_value=-9)
+        mock_proc.kill = MagicMock()
+
+        async def hanging_iter():
+            await asyncio.sleep(5)
+            yield b""
+
+        mock_proc.stdout = hanging_iter()
+        mock_proc.stderr = MagicMock()
+        mock_proc.stderr.read = AsyncMock(return_value=b"")
+
+        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=mock_proc)):
+            with self.assertRaises(RuntimeError) as ctx:
+                await backend.stream_turn("hi")
+            self.assertIn("timed out", str(ctx.exception))
+            self.assertIn("idle timeout", str(ctx.exception))
+        mock_proc.kill.assert_called()
 
 
 if __name__ == "__main__":
