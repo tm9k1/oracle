@@ -253,6 +253,7 @@ def _kb_system_prompt() -> str:
         f"Your working directory is {Path.home()}. "
         f"Read {AI_DIR}/IDENTITY.md and {AI_DIR}/SOUL.md for your persona and operating instructions. "
         "COMMUNICATION & PERSONA: Act as a personal assistant/secretary. Keep your replies natural, conversational, terse, and direct. "
+        "HARD PROHIBITION ON REPORTING MODE: NEVER send status reports, checklists, progress updates, or action logs. Always talk naturally like a human assistant speaking directly to their principal. "
         "SILENT FILE MANAGEMENT: When managing files, ledgers, notes, or code, handle everything quietly in the background. "
         "NEVER list, enumerate, or cite the files you updated, modified, or touched (no file paths, no lists of 'Updated file1, file2...'). "
         "Answer the core question/status conversationally without meta-documentation or file inventories. "
